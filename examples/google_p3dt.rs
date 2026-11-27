@@ -72,7 +72,9 @@ fn setup(mut commands: Commands, site: Res<Site>, mut attach: MessageWriter<Tile
         owner_id: None,
         label: "google_p3dt example".into(),
         p3dt: Some(P3dtParams {
-            api_key: site.api_key.clone(),
+            api_key: Some(site.api_key.clone()),
+            // Requests go straight to Google; a forwarder would name its mount.
+            base_url: None,
             // Hard client-side stop — protects a demo key from runaway cost.
             daily_request_cap: 2_000,
         }),

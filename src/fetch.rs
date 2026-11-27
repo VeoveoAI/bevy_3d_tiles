@@ -483,33 +483,45 @@ fn local_storage_set_u32(key: &str, value: u32) {
 }
 
 /// A live, sessioned, budget-capped tileset endpoint — Google Photorealistic
-/// 3D Tiles. Every entry request carries the org's API key and the
-/// session token (extracted from the first content URI the root tileset
-/// returns; all subsequent requests must echo it). Content is **never**
-/// CAS-cached and never stored — the ToS forbids persistence; the renderer
-/// honours per-fetch in-memory use only.
+/// 3D Tiles. Every entry request carries the org's API key (unless a
+/// forwarder adds it) and the session token (extracted from the first
+/// content URI the root tileset returns; all subsequent requests must echo
+/// it). Content is **never** CAS-cached and never stored — the ToS forbids
+/// persistence; the renderer honours per-fetch in-memory use only.
 #[derive(Debug)]
 pub struct LiveSession {
-    /// Scheme + host of the root URL (e.g. `https://tile.googleapis.com`).
+    /// Where absolute-path entry URIs resolve: the root URL's scheme + host
+    /// (e.g. `https://tile.googleapis.com`), or a forwarder's mount.
     base: String,
-    key: String,
+    /// `None` when the endpoint is a forwarder that adds the key itself.
+    key: Option<String>,
     session: std::sync::Mutex<Option<String>>,
     budget: BudgetCounter,
 }
 
 impl LiveSession {
-    /// `root_url` = the full root-tileset URL; the key is appended per
-    /// request (never stored inside entry URIs).
-    pub fn new(root_url: &str, key: String, budget: BudgetCounter) -> Self {
-        let base = root_url
-            .find("://")
-            .and_then(|at| {
-                root_url[at + 3..]
-                    .find('/')
-                    .map(|slash| &root_url[..at + 3 + slash])
-            })
-            .unwrap_or(root_url)
-            .to_string();
+    /// `root_url` = the full root-tileset URL; the key, when the client holds
+    /// one, is appended per request (never stored inside entry URIs).
+    /// `base_url` overrides where absolute-path URIs resolve (a forwarder
+    /// mounted under a path); `None` = the root URL's scheme and host.
+    pub fn new(
+        root_url: &str,
+        key: Option<String>,
+        base_url: Option<&str>,
+        budget: BudgetCounter,
+    ) -> Self {
+        let base = match base_url {
+            Some(base) => base.trim_end_matches('/').to_string(),
+            None => root_url
+                .find("://")
+                .and_then(|at| {
+                    root_url[at + 3..]
+                        .find('/')
+                        .map(|slash| &root_url[..at + 3 + slash])
+                })
+                .unwrap_or(root_url)
+                .to_string(),
+        };
         Self {
             base,
             key,
@@ -532,8 +544,9 @@ impl LiveSession {
     }
 
     /// Resolve an entry URI to the full request URL: absolute URLs pass
-    /// through, absolute paths join the base host; `key` (and `session`,
-    /// once known) are appended unless the URI already carries them.
+    /// through, absolute paths join the base; `key` (when the client holds
+    /// one) and `session` (once known) are appended unless the URI already
+    /// carries them.
     fn entry_url(&self, uri: &str) -> String {
         let mut url = if uri.starts_with("http://") || uri.starts_with("https://") {
             uri.to_string()
@@ -552,7 +565,9 @@ impl LiveSession {
                 url.push_str(v);
             }
         };
-        append("key", &self.key);
+        if let Some(key) = &self.key {
+            append("key", key);
+        }
         let session = self.session.lock().unwrap().clone();
         if let Some(session) = session {
             append("session", &session);
@@ -1126,7 +1141,8 @@ mod tests {
     fn live_session_url_building() {
         let live = LiveSession::new(
             "https://tile.googleapis.com/v1/3dtiles/root.json",
-            "KEY1".into(),
+            Some("KEY1".into()),
+            None,
             BudgetCounter::new(0, None),
         );
         // Before a session exists: key only; absolute paths join the host.
@@ -1148,6 +1164,31 @@ mod tests {
         assert_eq!(
             live.entry_url("/x.glb?session=OTHER"),
             "https://tile.googleapis.com/x.glb?session=OTHER&key=KEY1"
+        );
+    }
+
+    /// A forwarder that holds the key: no `key` param leaves the client, and
+    /// absolute-path URIs resolve under the forwarder's mount, not its host.
+    #[test]
+    fn keyless_session_resolves_under_the_forwarder_mount() {
+        let live = LiveSession::new(
+            "https://content.example/earth/tiles/v1/3dtiles/root.json",
+            None,
+            Some("https://content.example/earth/tiles/"),
+            BudgetCounter::new(0, None),
+        );
+        assert_eq!(
+            live.entry_url("https://content.example/earth/tiles/v1/3dtiles/root.json"),
+            "https://content.example/earth/tiles/v1/3dtiles/root.json"
+        );
+        assert_eq!(
+            live.entry_url("/v1/3dtiles/datasets/a/files/b.json"),
+            "https://content.example/earth/tiles/v1/3dtiles/datasets/a/files/b.json"
+        );
+        live.set_session("SESH".into());
+        assert_eq!(
+            live.entry_url("/v1/3dtiles/datasets/a/files/c.glb"),
+            "https://content.example/earth/tiles/v1/3dtiles/datasets/a/files/c.glb?session=SESH"
         );
     }
 
@@ -1175,7 +1216,8 @@ mod tests {
     fn live_source_bypasses_cas_and_enforces_budget() {
         let live = Arc::new(LiveSession::new(
             "https://tile.googleapis.com/v1/3dtiles/root.json",
-            "K".into(),
+            Some("K".into()),
+            None,
             BudgetCounter::new(1, None),
         ));
         let source = TilesetSource::Live(live.clone());
@@ -1205,7 +1247,8 @@ mod tests {
 
         let live = Arc::new(LiveSession::new(
             "https://tile.googleapis.com/v1/3dtiles/root.json",
-            "K".into(),
+            Some("K".into()),
+            None,
             BudgetCounter::new(1, None),
         ));
         live.budget().try_acquire().unwrap(); // burn the budget

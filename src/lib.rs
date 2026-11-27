@@ -257,8 +257,15 @@ impl Default for Tiles3dConfig {
 /// Google P3DT per-layer config, denormalized from the project row.
 #[derive(Debug, Clone)]
 pub struct P3dtParams {
-    /// Org's Map Tiles API key (client-visible by design).
-    pub api_key: String,
+    /// Org's Map Tiles API key, which the client appends to every request.
+    /// `None` when the endpoint is a forwarder that adds the key itself, so
+    /// the key never reaches the client.
+    pub api_key: Option<String>,
+    /// Where the tileset's absolute-path URIs (`/v1/3dtiles/…`) resolve.
+    /// `None` = the root URL's scheme and host (Google itself); a forwarder
+    /// mounted under a path names its mount, e.g.
+    /// `https://content.example/earth/tiles`.
+    pub base_url: Option<String>,
     /// Hard per-day stop on billable session-opening (root) requests; 0 = no
     /// client-side cap (a cost guardrail). Sessioned tile requests are
     /// unmetered by Google and never charged against this.
@@ -1098,7 +1105,12 @@ async fn open_tileset(
         // Live sessioned endpoint (Google P3DT): keyed, budget-capped,
         // never CAS-cached. The root fetch is the billed "root request".
         let budget = BudgetCounter::new(p3dt.daily_request_cap, Some("p3dt"));
-        let live = Arc::new(LiveSession::new(spec, p3dt.api_key, budget));
+        let live = Arc::new(LiveSession::new(
+            spec,
+            p3dt.api_key,
+            p3dt.base_url.as_deref(),
+            budget,
+        ));
         let source = TilesetSource::Live(live.clone());
         let bytes = source
             .read_entry_cached(spec, None)
