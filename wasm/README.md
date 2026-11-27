@@ -10,7 +10,10 @@ Browser builds need two JS hooks the crate calls via `wasm-bindgen`
 
 Setup: include `shims.js` in your `index.html` (a plain `<script>`, before the
 wasm loads) and serve `libktx_read.js` + `libktx_read.wasm` from your dist
-root. Both shims lazy-load on first use — tilesets without KTX2/Draco content
+root. A page that serves the Draco decoder itself (`draco_wasm_wrapper_gltf.js`
++ `draco_decoder_gltf.wasm`, Draco 1.5.7) sets `window.__tt_draco_base` to their
+folder, ending in `/`, before `shims.js` runs; without it the shim loads them
+from gstatic. Both shims lazy-load on first use — tilesets without KTX2/Draco content
 never pay for them.
 
 Degradation without the shims is clean: KTX2 tiles render untextured

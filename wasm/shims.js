@@ -12,7 +12,10 @@
       // attribute unique ids) -> Promise<{indices: Uint32Array,
       // attributes: [{id, components, data: Float32Array}]}>.
       window.__tt_draco_decode = (function () {
-        var DECODER_BASE = 'https://www.gstatic.com/draco/versioned/decoders/1.5.7/';
+        // A page that serves the decoder itself sets window.__tt_draco_base
+        // (ending in '/') before this script runs; otherwise gstatic.
+        var DECODER_BASE = window.__tt_draco_base ||
+          'https://www.gstatic.com/draco/versioned/decoders/1.5.7/';
         var modPromise = null;
         function loadModule() {
           if (!modPromise) {
