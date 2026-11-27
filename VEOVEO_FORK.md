@@ -1,0 +1,48 @@
+# VeoveoAI Fork
+
+This fork carries Veoveo changes on `main` over upstream `bevy_3d_tiles`
+(`upstream` = `https://github.com/Arvikasoft/bevy_3d_tiles`, branch `main`, release
+tags `vX.Y.Z`). Veoveo components depend on it by Git revision; nothing here is
+published to crates.io, and nothing goes upstream unless the owner decides to
+contribute a patch.
+
+- Current upstream base: `a6a9407` (`main`, release `0.6.0` for Bevy 0.20).
+- Update this file whenever a fork change is added, changed or retired.
+
+## Updating To Latest Upstream
+
+1. Fetch `upstream` and replay the changes under "Carried" onto the upstream revision
+   being adopted, in a new branch.
+2. For each change, first check whether upstream now provides the same behavior. If it
+   does, drop ours and record that here.
+3. Run the checks the fork's CI runs: `cargo fmt --check`,
+   `cargo clippy --all-features --all-targets -- -D warnings`, `cargo test --lib`,
+   `cargo check --target wasm32-unknown-unknown --features points,splats` and
+   `cargo check --manifest-path viewer/Cargo.toml --target wasm32-unknown-unknown`.
+4. Update the upstream base above, then re-pin the consumers.
+
+## Carried
+
+### A keyless live session under a forwarder's mount
+
+Upstream's live session (Google Photorealistic 3D Tiles) appends the API key to every
+request, so the key is in the browser, and resolves the tileset's absolute-path URIs
+(`/v1/3dtiles/…`) against the root URL's host. Veoveo's Earth server forwards the
+browser's requests to Google and adds the key itself, under a path of its own origin.
+
+- `P3dtParams::api_key` is an `Option<String>`: `None` sends no `key` parameter.
+- `P3dtParams::base_url` names where absolute-path URIs resolve; `None` keeps
+  upstream's root-host behavior.
+- `LiveSession::new` takes both.
+- Check: `fetch::tests::keyless_session_resolves_under_the_forwarder_mount`, and the
+  existing live-session tests with the key held by the client.
+
+### A Draco decoder base the page sets
+
+Upstream's Draco shim loads Google's glTF Draco decoder from `www.gstatic.com`. A page
+that serves the decoder from its own origin sets `window.__tt_draco_base` before
+`shims.js` runs (`wasm/shims.js`, `wasm/README.md`). Without it the shim loads from
+gstatic as upstream does.
+
+- Check: Earth's viewer decodes Google's Draco tiles with the decoder from its own
+  origin.
