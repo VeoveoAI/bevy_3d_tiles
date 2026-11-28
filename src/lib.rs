@@ -1080,15 +1080,7 @@ fn looks_like_external_tileset(bytes: &[u8]) -> bool {
 /// root response embeds the token in its child URIs; every subsequent
 /// request must echo it).
 fn adopt_session(live: &LiveSession, tileset: &schema::Tileset) {
-    fn find(tile: &schema::Tile) -> Option<String> {
-        if let Some(content) = &tile.content
-            && let Some(session) = fetch::extract_session_param(&content.uri)
-        {
-            return Some(session);
-        }
-        tile.children.iter().find_map(find)
-    }
-    if let Some(session) = find(&tileset.root) {
+    if let Some(session) = fetch::session_of(tileset) {
         let fresh = !live.has_session();
         live.set_session(session);
         if fresh {

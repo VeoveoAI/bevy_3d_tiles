@@ -52,6 +52,14 @@ impl FetchError {
     /// the tile `Failed` for the tileset's lifetime, which is correct for
     /// content that genuinely isn't there and disastrous for a one-frame
     /// origin blip (the BASEMAP-TILING "any failed fetch is terminal" risk).
+    /// The HTTP status of a failed request, when it got an answer.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            FetchError::Http(msg) => parse_status_code(msg),
+            _ => None,
+        }
+    }
+
     pub fn is_transient(&self) -> bool {
         match self {
             // Both HTTP backends format status failures as "status {n} …"
@@ -488,15 +496,34 @@ fn local_storage_set_u32(key: &str, value: u32) {
 /// content URI the root tileset returns; all subsequent requests must echo
 /// it). Content is **never** CAS-cached and never stored — the ToS forbids
 /// persistence; the renderer honours per-fetch in-memory use only.
+///
+/// Google expires a session after some hours and answers every request
+/// under it with `400 INVALID_ARGUMENT`. A sessioned request that gets a 400
+/// renews the session once — one root request, shared by every request that
+/// failed under the same session — and retries under the new one.
 #[derive(Debug)]
 pub struct LiveSession {
+    /// The root tileset's URL, requested again to renew the session.
+    root: String,
     /// Where absolute-path entry URIs resolve: the root URL's scheme + host
     /// (e.g. `https://tile.googleapis.com`), or a forwarder's mount.
     base: String,
     /// `None` when the endpoint is a forwarder that adds the key itself.
     key: Option<String>,
-    session: std::sync::Mutex<Option<String>>,
+    session: std::sync::Mutex<SessionState>,
     budget: BudgetCounter,
+}
+
+#[derive(Debug, Default)]
+struct SessionState {
+    token: Option<String>,
+    /// Bumped by every renewal: a request that failed under an older
+    /// session retries under the current one without renewing again.
+    generation: u64,
+    /// A renewal is in flight; other failed requests wait for it.
+    renewing: bool,
+    /// Renewal attempts finished, successful or not.
+    attempts: u64,
 }
 
 impl LiveSession {
@@ -523,9 +550,10 @@ impl LiveSession {
                 .to_string(),
         };
         Self {
+            root: root_url.to_string(),
             base,
             key,
-            session: std::sync::Mutex::new(None),
+            session: std::sync::Mutex::new(SessionState::default()),
             budget,
         }
     }
@@ -536,23 +564,49 @@ impl LiveSession {
 
     /// Adopt the session token discovered in a tileset's content URIs.
     pub fn set_session(&self, token: String) {
-        *self.session.lock().unwrap() = Some(token);
+        self.session.lock().unwrap().token = Some(token);
     }
 
     pub fn has_session(&self) -> bool {
-        self.session.lock().unwrap().is_some()
+        self.session.lock().unwrap().token.is_some()
     }
 
     /// Resolve an entry URI to the full request URL: absolute URLs pass
     /// through, absolute paths join the base; `key` (when the client holds
-    /// one) and `session` (once known) are appended unless the URI already
-    /// carries them.
+    /// one) is appended unless the URI carries it, and the current session
+    /// (once known) replaces any session the URI carries — the root's child
+    /// URIs embed the session they were issued under, which a renewal ends.
+    #[cfg(test)]
     fn entry_url(&self, uri: &str) -> String {
+        self.resolve(uri).0
+    }
+
+    /// [`Self::entry_url`] and the session generation it was built under.
+    fn resolve(&self, uri: &str) -> (String, u64) {
+        let state = self.session.lock().unwrap();
+        let url = self.url(uri, state.token.as_deref());
+        (url, state.generation)
+    }
+
+    fn url(&self, uri: &str, session: Option<&str>) -> String {
         let mut url = if uri.starts_with("http://") || uri.starts_with("https://") {
             uri.to_string()
         } else {
             format!("{}/{}", self.base, uri.trim_start_matches('/'))
         };
+        if session.is_some()
+            && let Some((path, query)) = url.split_once('?')
+        {
+            let kept: Vec<&str> = query
+                .split('&')
+                .filter(|p| !p.starts_with("session=") && !p.is_empty())
+                .collect();
+            url = if kept.is_empty() {
+                path.to_string()
+            } else {
+                format!("{path}?{}", kept.join("&"))
+            };
+        }
         let mut append = |k: &str, v: &str| {
             let marker = format!("{k}=");
             let has = url
@@ -568,12 +622,97 @@ impl LiveSession {
         if let Some(key) = &self.key {
             append("key", key);
         }
-        let session = self.session.lock().unwrap().clone();
         if let Some(session) = session {
-            append("session", &session);
+            append("session", session);
         }
         url
     }
+
+    /// Fetch one entry, renewing an expired session once.
+    async fn read(&self, uri: &str, abort: Option<&AbortHandle>) -> Result<Vec<u8>, FetchError> {
+        let (url, generation) = self.resolve(uri);
+        match self.get(url.clone(), abort).await {
+            Err(error) if error.status() == Some(400) && has_session_param(&url) => {
+                if let Err(renewal) = self.renew(generation, abort).await {
+                    bevy::log::warn!("tiles3d: P3DT session renewal failed: {renewal}");
+                    return Err(error);
+                }
+                self.get(self.resolve(uri).0, abort).await
+            }
+            other => other,
+        }
+    }
+
+    /// One request. Google meters P3DT on root tileset requests only; a
+    /// request carrying a `session` token is served free within that root
+    /// request's session. Charge the daily budget for session-opening
+    /// requests alone, so the cap is denominated in the billable unit.
+    async fn get(&self, url: String, abort: Option<&AbortHandle>) -> Result<Vec<u8>, FetchError> {
+        if !has_session_param(&url) {
+            self.budget
+                .try_acquire()
+                .map_err(FetchError::BudgetExhausted)?;
+        }
+        ByteSource::Http(url).read_all_abortable(abort).await
+    }
+
+    /// Replace the session `seen` failed under: one root request at a time,
+    /// and none when another request already replaced it.
+    async fn renew(&self, seen: u64, abort: Option<&AbortHandle>) -> Result<(), FetchError> {
+        let mut waited_on = None;
+        loop {
+            {
+                let mut state = self.session.lock().unwrap();
+                if state.generation != seen {
+                    return Ok(());
+                }
+                if state.renewing {
+                    waited_on.get_or_insert(state.attempts);
+                } else if waited_on.is_some_and(|attempt| state.attempts > attempt) {
+                    return Err(FetchError::Io(
+                        "the renewal this request waited on failed".into(),
+                    ));
+                } else {
+                    state.renewing = true;
+                    break;
+                }
+            }
+            backoff_sleep(50).await;
+            check_abort(abort)?;
+        }
+        // Not abortable: the waiting requests share this one.
+        let renewed = self.open_session().await;
+        let mut state = self.session.lock().unwrap();
+        state.renewing = false;
+        state.attempts += 1;
+        let token = renewed?;
+        state.token = Some(token);
+        state.generation += 1;
+        bevy::log::info!("tiles3d: P3DT session renewed");
+        Ok(())
+    }
+
+    /// A root request, the billed opening of a new session; its token.
+    async fn open_session(&self) -> Result<String, FetchError> {
+        let bytes = self.get(self.url(&self.root, None), None).await?;
+        let tileset = crate::schema::parse_tileset(&bytes)
+            .map_err(|e| FetchError::Io(format!("parse P3DT root: {e}")))?;
+        session_of(&tileset).ok_or_else(|| FetchError::Io("the P3DT root names no session".into()))
+    }
+}
+
+/// The first `session` a tileset's content URIs carry (the P3DT protocol:
+/// the root response embeds the token in its child URIs).
+pub fn session_of(tileset: &crate::schema::Tileset) -> Option<String> {
+    fn find(tile: &crate::schema::Tile) -> Option<String> {
+        if let Some(content) = &tile.content
+            && let Some(session) = extract_session_param(&content.uri)
+        {
+            return Some(session);
+        }
+        tile.children.iter().find_map(find)
+    }
+    find(&tileset.root)
 }
 
 /// Whether a resolved request URL carries a `session` query parameter — the
@@ -651,20 +790,7 @@ impl TilesetSource {
                         e => FetchError::Io(format!("3tz entry {uri}: {e}")),
                     })
             }
-            TilesetSource::Live(live) => {
-                let url = live.entry_url(uri);
-                // Google meters P3DT on root tileset requests only; a request
-                // carrying a `session` token is served free within that root
-                // request's session. Charge the daily budget for
-                // session-opening requests alone, so the cap is denominated
-                // in the billable unit.
-                if !has_session_param(&url) {
-                    live.budget
-                        .try_acquire()
-                        .map_err(FetchError::BudgetExhausted)?;
-                }
-                ByteSource::Http(url).read_all_abortable(abort).await
-            }
+            TilesetSource::Live(live) => live.read(uri, abort).await,
         }
     }
 
@@ -1156,15 +1282,215 @@ mod tests {
             "https://tile.googleapis.com/v1/3dtiles/root.json?key=KEY1"
         );
         live.set_session("SESH".into());
-        // Session appended once known; an existing session param is kept.
+        // Session appended once known; it replaces a session the URI
+        // carries (the root's child URIs embed the one they were issued under).
         assert_eq!(
             live.entry_url("/x.glb"),
             "https://tile.googleapis.com/x.glb?key=KEY1&session=SESH"
         );
         assert_eq!(
             live.entry_url("/x.glb?session=OTHER"),
-            "https://tile.googleapis.com/x.glb?session=OTHER&key=KEY1"
+            "https://tile.googleapis.com/x.glb?key=KEY1&session=SESH"
         );
+        assert_eq!(
+            live.entry_url("/x.glb?a=1&session=OTHER&b=2"),
+            "https://tile.googleapis.com/x.glb?a=1&b=2&key=KEY1&session=SESH"
+        );
+    }
+
+    /// A stand-in for Google P3DT over plain HTTP: every root request opens a
+    /// new session and ends the previous one; a file answers 200 under the
+    /// live session and Google's `400 INVALID_ARGUMENT` under any other.
+    struct FakeP3dt {
+        url: String,
+        roots: Arc<std::sync::atomic::AtomicUsize>,
+        live: Arc<std::sync::Mutex<String>>,
+        root_status: Arc<std::sync::atomic::AtomicU16>,
+    }
+
+    impl FakeP3dt {
+        fn start() -> Self {
+            use std::io::{BufRead, BufReader, Write};
+            use std::sync::atomic::Ordering;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let roots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let live = Arc::new(std::sync::Mutex::new(String::new()));
+            let root_status = Arc::new(std::sync::atomic::AtomicU16::new(200));
+            let (r, l, st) = (roots.clone(), live.clone(), root_status.clone());
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let (r, l, st) = (r.clone(), l.clone(), st.clone());
+                    std::thread::spawn(move || {
+                        let mut line = String::new();
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        reader.read_line(&mut line).unwrap();
+                        loop {
+                            let mut header = String::new();
+                            reader.read_line(&mut header).unwrap();
+                            if header == "\r\n" || header.is_empty() {
+                                break;
+                            }
+                        }
+                        let target = line.split(' ').nth(1).unwrap_or("/").to_string();
+                        let session = extract_session_param(&target);
+                        let (status, body) = if target.starts_with("/tiles/v1/3dtiles/root.json") {
+                            let status = st.load(Ordering::SeqCst);
+                            if status == 200 {
+                                let n = r.fetch_add(1, Ordering::SeqCst) + 1;
+                                let token = format!("S{n}");
+                                *l.lock().unwrap() = token.clone();
+                                (
+                                    200,
+                                    format!(
+                                        r#"{{"asset":{{"version":"1.0"}},"geometricError":1e4,"root":{{"boundingVolume":{{"sphere":[0,0,0,1]}},"geometricError":1e4,"children":[{{"boundingVolume":{{"sphere":[0,0,0,1]}},"geometricError":1e3,"content":{{"uri":"/v1/3dtiles/datasets/D/files/a.json?session={token}"}}}}]}}}}"#
+                                    ),
+                                )
+                            } else {
+                                (status, String::new())
+                            }
+                        } else if !target.starts_with("/tiles/v1/3dtiles/datasets/") {
+                            (404, String::new())
+                        } else if session.as_deref() == Some(l.lock().unwrap().as_str()) {
+                            (200, "TILE".to_string())
+                        } else {
+                            (
+                                400,
+                                r#"{"error":{"code":400,"status":"INVALID_ARGUMENT"}}"#.to_string(),
+                            )
+                        };
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    });
+                }
+            });
+            Self {
+                url,
+                roots,
+                live,
+                root_status,
+            }
+        }
+
+        fn roots(&self) -> usize {
+            self.roots.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Google ends the session (its lifetime ran out).
+        fn expire(&self) {
+            *self.live.lock().unwrap() = "expired".into();
+        }
+
+        /// A keyless live source mounted under `/tiles`, its session opened.
+        fn open(&self) -> (Arc<LiveSession>, TilesetSource) {
+            let live = Arc::new(LiveSession::new(
+                &format!("{}/tiles/v1/3dtiles/root.json", self.url),
+                None,
+                Some(&format!("{}/tiles", self.url)),
+                BudgetCounter::new(0, None),
+            ));
+            let source = TilesetSource::Live(live.clone());
+            let root = bevy::tasks::block_on(source.read_entry(&live.root)).unwrap();
+            let tileset = crate::schema::parse_tileset(&root).unwrap();
+            live.set_session(session_of(&tileset).unwrap());
+            (live, source)
+        }
+    }
+
+    /// An expired session renews once and the request retries under the new
+    /// one — including a URI that embeds the expired session.
+    #[test]
+    fn an_expired_session_renews_and_the_request_retries() {
+        let google = FakeP3dt::start();
+        let (live, source) = google.open();
+        let embedded = "/v1/3dtiles/datasets/D/files/a.json?session=S1";
+        assert_eq!(
+            bevy::tasks::block_on(source.read_entry(embedded)).unwrap(),
+            b"TILE"
+        );
+        assert_eq!(google.roots(), 1);
+
+        google.expire();
+        assert_eq!(
+            bevy::tasks::block_on(source.read_entry(embedded)).unwrap(),
+            b"TILE"
+        );
+        assert_eq!(google.roots(), 2, "one renewal");
+        assert_eq!(
+            live.budget().used(),
+            2,
+            "the renewal is a billed root request"
+        );
+        assert!(live.entry_url(embedded).ends_with("session=S2"));
+        // Under the renewed session: no further root request.
+        let plain = "/v1/3dtiles/datasets/D/files/b.glb";
+        assert_eq!(
+            bevy::tasks::block_on(source.read_entry(plain)).unwrap(),
+            b"TILE"
+        );
+        assert_eq!(google.roots(), 2);
+    }
+
+    /// Requests that fail together under one expired session share one renewal.
+    #[test]
+    fn concurrent_failures_share_one_renewal() {
+        let google = FakeP3dt::start();
+        let (_live, source) = google.open();
+        let source = Arc::new(source);
+        google.expire();
+        let threads: Vec<_> = (0..12)
+            .map(|i| {
+                let source = source.clone();
+                std::thread::spawn(move || {
+                    bevy::tasks::block_on(
+                        source.read_entry(&format!("/v1/3dtiles/datasets/D/files/{i}.glb")),
+                    )
+                })
+            })
+            .collect();
+        for thread in threads {
+            assert_eq!(thread.join().unwrap().unwrap(), b"TILE");
+        }
+        assert_eq!(google.roots(), 2, "one renewal for all twelve");
+    }
+
+    /// A failed renewal returns the request's own 400, and a 404 or a request
+    /// with no session never renews.
+    #[test]
+    fn renewal_is_bounded() {
+        let google = FakeP3dt::start();
+        let (_live, source) = google.open();
+        google.expire();
+        google
+            .root_status
+            .store(503, std::sync::atomic::Ordering::SeqCst);
+        let res = bevy::tasks::block_on(source.read_entry("/v1/3dtiles/datasets/D/files/a.glb"));
+        assert_eq!(res.unwrap_err().status(), Some(400));
+        assert_eq!(google.roots(), 1);
+
+        google
+            .root_status
+            .store(200, std::sync::atomic::Ordering::SeqCst);
+        let res = bevy::tasks::block_on(source.read_entry("/v1/3dtiles/elsewhere"));
+        assert_eq!(res.unwrap_err().status(), Some(404));
+        assert_eq!(google.roots(), 1);
+
+        let sessionless = LiveSession::new(
+            &format!("{}/tiles/v1/3dtiles/root.json", google.url),
+            None,
+            Some(&format!("{}/tiles", google.url)),
+            BudgetCounter::new(0, None),
+        );
+        let res = bevy::tasks::block_on(
+            TilesetSource::Live(Arc::new(sessionless))
+                .read_entry("/v1/3dtiles/datasets/D/files/a.glb"),
+        );
+        assert_eq!(res.unwrap_err().status(), Some(400));
+        assert_eq!(google.roots(), 1);
     }
 
     /// A forwarder that holds the key: no `key` param leaves the client, and

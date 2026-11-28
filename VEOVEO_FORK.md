@@ -56,3 +56,23 @@ its DOM code are removed. `TilesetCredits` still carries the copyright lines and
 `google_visible` for the host.
 
 - Check: Earth's page has no `#tt-google-logo` element while tiles render.
+
+### Renewing an expired live session
+
+Upstream adopts the session from the root tileset once, keeps the session a URI embeds,
+and marks a live tile `Failed` on any error. Google ends a session after some hours and
+answers every request under it with `400 INVALID_ARGUMENT`; a page left open then loses
+every tile it has not loaded yet, leaving holes. Measured on Earth, 2026-11-28: a session
+issued at 00:48 UTC answered 400 at 11:23 UTC, and the same file answered 200 under a
+new session.
+
+- A sessioned request that gets a 400 renews the session once, with one root request
+  (billed, charged to the daily budget) shared by every request that failed under the
+  same session, and retries under the new one (`LiveSession::read`, `renew`).
+- The current session replaces a session the URI embeds, so the root's child URIs
+  follow a renewal.
+- A failed renewal returns the request's own error; a 404, or a request with no
+  session, never renews.
+- Check: `fetch::tests::an_expired_session_renews_and_the_request_retries`,
+  `concurrent_failures_share_one_renewal` and `renewal_is_bounded`, against a local
+  stand-in for Google that ends a session on demand.
