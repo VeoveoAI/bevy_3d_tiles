@@ -71,8 +71,9 @@ new session.
   same session, and retries under the new one (`LiveSession::read`, `renew`).
 - The current session replaces a session the URI embeds, so the root's child URIs
   follow a renewal.
-- A failed renewal returns the request's own error; a 404, or a request with no
-  session, never renews.
+- A failed renewal returns the request's own error, and a request cancelled while it
+  waits reports the cancellation; a 404, or a request with no session, never renews.
 - Check: `fetch::tests::an_expired_session_renews_and_the_request_retries`,
-  `concurrent_failures_share_one_renewal` and `renewal_is_bounded`, against a local
+  `concurrent_failures_share_one_renewal`, `renewal_is_bounded` and
+  `a_request_cancelled_while_waiting_reports_the_cancellation`, against a local
   stand-in for Google that ends a session on demand.

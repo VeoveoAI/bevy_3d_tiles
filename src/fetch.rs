@@ -633,9 +633,14 @@ impl LiveSession {
         let (url, generation) = self.resolve(uri);
         match self.get(url.clone(), abort).await {
             Err(error) if error.status() == Some(400) && has_session_param(&url) => {
-                if let Err(renewal) = self.renew(generation, abort).await {
-                    bevy::log::warn!("tiles3d: P3DT session renewal failed: {renewal}");
-                    return Err(error);
+                match self.renew(generation, abort).await {
+                    Ok(()) => {}
+                    // Cancelled while waiting: the tile fell out of the cut.
+                    Err(FetchError::Aborted) => return Err(FetchError::Aborted),
+                    Err(renewal) => {
+                        bevy::log::warn!("tiles3d: P3DT session renewal failed: {renewal}");
+                        return Err(error);
+                    }
                 }
                 self.get(self.resolve(uri).0, abort).await
             }
@@ -1306,6 +1311,7 @@ mod tests {
         roots: Arc<std::sync::atomic::AtomicUsize>,
         live: Arc<std::sync::Mutex<String>>,
         root_status: Arc<std::sync::atomic::AtomicU16>,
+        refused: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl FakeP3dt {
@@ -1317,11 +1323,17 @@ mod tests {
             let roots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let live = Arc::new(std::sync::Mutex::new(String::new()));
             let root_status = Arc::new(std::sync::atomic::AtomicU16::new(200));
-            let (r, l, st) = (roots.clone(), live.clone(), root_status.clone());
+            let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (r, l, st, rf) = (
+                roots.clone(),
+                live.clone(),
+                root_status.clone(),
+                refused.clone(),
+            );
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(mut stream) = stream else { continue };
-                    let (r, l, st) = (r.clone(), l.clone(), st.clone());
+                    let (r, l, st, rf) = (r.clone(), l.clone(), st.clone(), rf.clone());
                     std::thread::spawn(move || {
                         let mut line = String::new();
                         let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -1355,6 +1367,7 @@ mod tests {
                         } else if session.as_deref() == Some(l.lock().unwrap().as_str()) {
                             (200, "TILE".to_string())
                         } else {
+                            rf.fetch_add(1, Ordering::SeqCst);
                             (
                                 400,
                                 r#"{"error":{"code":400,"status":"INVALID_ARGUMENT"}}"#.to_string(),
@@ -1373,7 +1386,12 @@ mod tests {
                 roots,
                 live,
                 root_status,
+                refused,
             }
+        }
+
+        fn files_answered_400(&self) -> usize {
+            self.refused.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         fn roots(&self) -> usize {
@@ -1456,6 +1474,29 @@ mod tests {
             assert_eq!(thread.join().unwrap().unwrap(), b"TILE");
         }
         assert_eq!(google.roots(), 2, "one renewal for all twelve");
+    }
+
+    /// A request cancelled while it waits for another request's renewal
+    /// reports the cancellation, not the 400 it got before.
+    #[test]
+    fn a_request_cancelled_while_waiting_reports_the_cancellation() {
+        let google = FakeP3dt::start();
+        let (live, source) = google.open();
+        google.expire();
+        live.session.lock().unwrap().renewing = true; // another request is renewing
+        let abort = AbortHandle::new();
+        // Cancel after the request has had its 400 and is waiting.
+        let later = abort.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            later.trigger();
+        });
+        let res = bevy::tasks::block_on(
+            source.read_entry_cached("/v1/3dtiles/datasets/D/files/a.glb", Some(&abort)),
+        );
+        assert!(matches!(res, Err(FetchError::Aborted)), "{res:?}");
+        assert_eq!(google.roots(), 1, "no renewal of its own");
+        assert_eq!(google.files_answered_400(), 1, "it got the 400 first");
     }
 
     /// A failed renewal returns the request's own 400, and a 404 or a request
