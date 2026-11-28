@@ -46,3 +46,13 @@ gstatic as upstream does.
 
 - Check: Earth's viewer decodes Google's Draco tiles with the decoder from its own
   origin.
+
+### No Google logo in the page
+
+Upstream adds a `#tt-google-logo` element to the page on wasm, loading Google's wordmark
+from `www.gstatic.com`, while Photorealistic 3D Tiles are on screen. Veoveo's host
+presents attribution its own way, so the fork draws nothing: `update_google_logo` and
+its DOM code are removed. `TilesetCredits` still carries the copyright lines and
+`google_visible` for the host.
+
+- Check: Earth's page has no `#tt-google-logo` element while tiles render.

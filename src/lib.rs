@@ -520,9 +520,9 @@ impl ActiveTileset {
     }
 }
 
-/// Attribution side-band of the streaming tilesets, read by the basemap's
-/// overlay system: aggregated tile copyrights (P3DT ToS requires showing
-/// them) and whether Google content is on screen (logo requirement).
+/// Attribution side-band of the streaming tilesets, for the host to present:
+/// aggregated tile copyrights and whether Google content is on screen. The
+/// crate draws neither; the host decides how attribution is shown.
 #[derive(Resource, Default, PartialEq, Eq)]
 pub struct TilesetCredits {
     pub lines: Vec<String>,
@@ -890,7 +890,7 @@ impl Plugin for Tiles3dPlugin {
                     (apply_attach_detach, receive_tiles3d)
                         .chain()
                         .in_set(Tiles3dSet::Receive),
-                    (drive_tiles3d, apply_feature_visibility, update_google_logo)
+                    (drive_tiles3d, apply_feature_visibility)
                         .chain()
                         .in_set(Tiles3dSet::Drive),
                 ),
@@ -3030,56 +3030,6 @@ fn apply_feature_visibility(
         }
     }
 }
-
-/// Show/remove the Google logo overlay while Photorealistic 3D Tiles render
-/// (Map Tiles API attribution policy: the logo must be visible whenever
-/// Google content is; bottom-left, clear of the data attributions at
-/// bottom-right). Only touches the DOM on a state change.
-fn update_google_logo(credits: Res<TilesetCredits>, mut last: Local<Option<bool>>) {
-    let want = credits.google_visible;
-    if *last == Some(want) {
-        return;
-    }
-    *last = Some(want);
-    set_google_logo_dom(want);
-}
-
-/// Create/remove the `#tt-google-logo` overlay div (the official Google
-/// wordmark served from gstatic, on a subtle backing chip for contrast per
-/// the brand guidance).
-#[cfg(target_arch = "wasm32")]
-fn set_google_logo_dom(show: bool) {
-    const ID: &str = "tt-google-logo";
-    const LOGO_URL: &str =
-        "https://www.gstatic.com/images/branding/googlelogo/svg/googlelogo_clr_74x24px.svg";
-    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-        return;
-    };
-    if show {
-        if doc.get_element_by_id(ID).is_some() {
-            return;
-        }
-        let Some(body) = doc.body() else { return };
-        if let Ok(el) = doc.create_element("div") {
-            el.set_id(ID);
-            let _ = el.set_attribute(
-                "style",
-                "position:fixed;left:6px;bottom:4px;z-index:30;\
-                 background:rgba(255,255,255,0.85);padding:2px 7px;border-radius:4px;\
-                 pointer-events:none;user-select:none;line-height:0;",
-            );
-            el.set_inner_html(&format!(
-                "<img src=\"{LOGO_URL}\" alt=\"Google\" style=\"height:19px\">"
-            ));
-            let _ = body.append_child(&el);
-        }
-    } else if let Some(el) = doc.get_element_by_id(ID) {
-        el.remove();
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn set_google_logo_dom(_show: bool) {}
 
 #[cfg(test)]
 mod tests {

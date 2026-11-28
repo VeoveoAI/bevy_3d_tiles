@@ -14,9 +14,9 @@
 //!   client-side (persisted per UTC day in `localStorage` on wasm).
 //! * **Attribution aggregation** — per-tile `asset.copyright` lines land in
 //!   the [`TilesetCredits`] resource. **You must display them, plus the
-//!   Google logo, whenever tiles are on screen** (on wasm the crate drives a
-//!   `#tt-google-logo` DOM overlay; this native example logs the lines —
-//!   a real app renders them).
+//!   Google logo, whenever tiles are on screen** (the crate draws neither;
+//!   `TilesetCredits::google_visible` says when Google content is on screen.
+//!   This native example logs the lines — a real app renders them).
 
 use bevy::prelude::*;
 use bevy_3d_tiles::{
