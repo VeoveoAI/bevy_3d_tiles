@@ -77,3 +77,13 @@ new session.
   `concurrent_failures_share_one_renewal`, `renewal_is_bounded` and
   `a_request_cancelled_while_waiting_reports_the_cancellation`, against a local
   stand-in for Google that ends a session on demand.
+
+### Streaming progress for the host
+
+Upstream keeps the selection's rendered tiles and the scheduler's queue inside the drive
+system. `Tiles3dSets::load_stats` returns a `Tiles3dLoadStats` as of the last Drive that
+ran a selection: tiles rendered by tree depth, loads in flight, wanted loads not yet
+started by priority, and whether the view has a hole. Earth reports it to the console to
+measure time to detail.
+
+- Check: `tests::load_stats_report_rendered_depths_and_waiting_loads`.

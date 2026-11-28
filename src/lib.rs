@@ -667,10 +667,30 @@ impl TileMaterialCache {
     }
 }
 
+/// Streaming progress across every set, as of the last Drive that ran a
+/// selection: the depths the selection rendered and the scheduler's queue. For
+/// a host's loading indicator and for measuring time to detail
+/// ([`Tiles3dSets::load_stats`]).
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct Tiles3dLoadStats {
+    /// Tiles rendered, by tree depth (index = depth; a grafted external
+    /// tileset continues its parent's depth).
+    pub rendered_by_depth: Vec<u32>,
+    /// Loads in flight after the frame's issue.
+    pub in_flight: u32,
+    /// Wanted loads not yet started, by priority: urgent, descend (the
+    /// refinement frontier), normal, preload (ancestors of the cut).
+    pub waiting: [u32; 4],
+    /// Every set's selection painted its whole footprint (no hole).
+    pub covered: bool,
+}
+
 /// Live tilesets + scheduler counters.
 #[derive(Resource, Default)]
 pub struct Tiles3dSets {
     sets: Vec<ActiveTileset>,
+    /// [`Tiles3dSets::load_stats`].
+    load_stats: Tiles3dLoadStats,
     /// Anchors whose tileset open is still in flight — counted by
     /// [`Tiles3dSets::has_anchor`] so the asset loader doesn't double-attach
     /// while `tileset.json` streams, and cleared by a detach so the landing
@@ -722,6 +742,11 @@ fn ready_bytes(sets: &[ActiveTileset]) -> (u64, u64) {
 impl Tiles3dSets {
     /// Whether `anchor` is taken: streaming, opening, or terminally failed.
     /// The asset loader treats `true` as "nothing to do this frame".
+    /// Streaming progress as of the last Drive that ran a selection.
+    pub fn load_stats(&self) -> &Tiles3dLoadStats {
+        &self.load_stats
+    }
+
     pub fn has_anchor(&self, anchor: Entity) -> bool {
         self.pending_anchors.contains(&anchor)
             || self.failed_anchors.contains(&anchor)
@@ -2244,6 +2269,7 @@ fn drive_tiles3d(
         next_generation,
         resident_bytes: resident_cache,
         resident_cpu: cpu_cache,
+        load_stats,
         ..
     } = &mut *sets;
     *frame += 1;
@@ -2382,6 +2408,13 @@ fn drive_tiles3d(
     // a later set's refill (its hold keeps the coverage), so the round-robin
     // machinery below is not worth spending on it until a scene actually starves.
     let mut respawns_left = config.max_respawns_per_frame;
+    // Progress: rendered depths, coverage, and the wanted loads not started,
+    // read back after the issue below.
+    let mut stats = Tiles3dLoadStats {
+        covered: true,
+        ..Default::default()
+    };
+    let mut wanted: Vec<(usize, usize, traversal::Priority)> = Vec::new();
     for (set_idx, set) in sets.iter_mut().enumerate() {
         // Reclaim stale grafted subtrees once the tree has grown well past the
         // last pass — bounds the monotonic P3DT graft creep so the per-frame
@@ -2553,6 +2586,23 @@ fn drive_tiles3d(
         };
 
         let sel = traversal::select(tree, &tiles_content, &set.history, &culled, params);
+        for &t in &sel.render {
+            let depth = tree.nodes[t].depth as usize;
+            if stats.rendered_by_depth.len() <= depth {
+                stats.rendered_by_depth.resize(depth + 1, 0);
+            }
+            stats.rendered_by_depth[depth] += 1;
+        }
+        stats.covered &= sel.covered;
+        wanted.extend(
+            sel.loads
+                .iter()
+                .filter(|req| {
+                    matches!(set.slots[req.tile], TileSlot::NotLoaded)
+                        && tree.nodes[req.tile].content_uri.is_some()
+                })
+                .map(|req| (set_idx, req.tile, req.priority)),
+        );
 
         // Eviction clock: everything the pass wanted stays fresh.
         for (i, &touched) in sel.touched.iter().enumerate() {
@@ -2887,6 +2937,7 @@ fn drive_tiles3d(
     // gating and the empty-pool skip already happened at collection time
     // (`candidates` is empty in either case, so this is a no-op then).
     sort_load_candidates(&mut candidates, &rr_cursors);
+    let mut issued: usize = 0;
     for c in candidates {
         if load_slots == 0 {
             break;
@@ -2902,6 +2953,7 @@ fn drive_tiles3d(
         *next_generation += 1;
         set.slots[c.tile] = TileSlot::InFlight { generation };
         load_slots -= 1;
+        issued += 1;
         // Advance ONLY this class's cursor — see `sort_load_candidates` (c).
         rr_cursors.insert(c.class, c.set_id);
         any_in_flight = true;
@@ -2942,6 +2994,20 @@ fn drive_tiles3d(
             });
         });
     }
+
+    stats.in_flight = (in_flight_total + issued) as u32;
+    for (set_idx, tile, priority) in wanted {
+        if matches!(sets[set_idx].slots[tile], TileSlot::NotLoaded) {
+            let at = match priority {
+                traversal::Priority::Urgent => 0,
+                traversal::Priority::Descend => 1,
+                traversal::Priority::Normal => 2,
+                traversal::Priority::Preload => 3,
+            };
+            stats.waiting[at] += 1;
+        }
+    }
+    *load_stats = stats;
 
     // Attribution side-band (Google ToS): aggregated tile copyrights + the
     // Google-logo flag, consumed by the basemap overlay system. Change-gated
@@ -4557,6 +4623,64 @@ mod tests {
             materials.get(&live).is_some(),
             "clearing never removes a material a tile still holds"
         );
+    }
+
+    /// `load_stats` reports the depths the cut rendered and, with no load slot
+    /// free, the wanted loads still waiting, so a host can watch time to detail.
+    #[test]
+    fn load_stats_report_rendered_depths_and_waiting_loads() {
+        let mut app = despawn_test_app(test_config());
+        let tree = synth_tree([100.0, 6.0, 0.0]);
+        let (_, cam, _) = install_set(
+            &mut app,
+            tree,
+            SetFrame::Anchored,
+            Vec3::new(0.0, 0.0, 60_000.0),
+        );
+        app.update();
+        app.update();
+        let stats = app.world().resource::<Tiles3dSets>().load_stats().clone();
+        assert_eq!(stats.rendered_by_depth, vec![1], "far: the root alone");
+        assert!(stats.covered);
+        assert_eq!((stats.in_flight, stats.waiting), (0, [0; 4]));
+
+        move_camera(&mut app, cam, Vec3::new(0.0, 0.0, 600.0));
+        for _ in 0..40 {
+            app.update();
+        }
+        let stats = app.world().resource::<Tiles3dSets>().load_stats().clone();
+        assert_eq!(
+            stats.rendered_by_depth,
+            vec![0, 0, 16],
+            "near: the 16 leaves"
+        );
+
+        // From a cold start near, with the leaves not loaded and no load slot
+        // free: the children paint in their place, and the 16 leaves wait.
+        let mut app = despawn_test_app(Tiles3dConfig {
+            max_concurrent_loads: 0,
+            ..test_config()
+        });
+        let tree = synth_tree([100.0, 6.0, 0.0]);
+        let leaves = tiles_at_depth(&tree, 2);
+        install_set(
+            &mut app,
+            tree,
+            SetFrame::Anchored,
+            Vec3::new(0.0, 0.0, 600.0),
+        );
+        {
+            let mut sets = app.world_mut().resource_mut::<Tiles3dSets>();
+            for leaf in leaves {
+                sets.sets[0].slots[leaf] = TileSlot::NotLoaded;
+            }
+        }
+        app.update();
+        let stats = app.world().resource::<Tiles3dSets>().load_stats().clone();
+        assert_eq!(stats.rendered_by_depth, vec![0, 4], "the children cover");
+        assert!(stats.covered);
+        assert_eq!(stats.in_flight, 0);
+        assert_eq!(stats.waiting.iter().sum::<u32>(), 16, "{:?}", stats.waiting);
     }
 
     /// `resident_content_bytes` is O(1) for the host's per-frame ledger: Drive
