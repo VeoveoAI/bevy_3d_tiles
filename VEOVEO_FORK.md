@@ -87,3 +87,22 @@ started by priority, and whether the view has a hole. Earth reports it to the co
 measure time to detail.
 
 - Check: `tests::load_stats_report_rendered_depths_and_waiting_loads`.
+
+### Gaps on screen load first
+
+Upstream keeps finer tiles on screen while their pending siblings stream (kicking rule
+1), leaving the siblings' footprint empty, and queues those siblings at the priority of
+any tile in the cut: below the refinement frontier (`Descend`), and behind tiles nearer
+the centre of the screen. After a pan the new area beside detailed tiles stayed empty
+while detail elsewhere streamed.
+
+- A load whose tile fills such a gap is `Urgent`, nearest first with no screen-edge
+  malus. Under a contentless (grafted) parent the pending tiles themselves fill it;
+  where a coarser tile can fill a footprint that nothing paints, that tile alone is
+  raised (`traversal::visit`).
+- `Selection::gaps` and `Tiles3dLoadStats::gaps` count those loads; `covered` still
+  reports only holes no ancestor resolves.
+- Check: `traversal::tests::gaps_on_screen_load_before_detail`,
+  `coarse_painted_area_has_no_gap`, and the gap assertions in
+  `partial_refinement_keeps_onscreen_children_no_coarse_collapse` and
+  `contentless_parent_with_rendered_siblings_brakes_the_cascade`.

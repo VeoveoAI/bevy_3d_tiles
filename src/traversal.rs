@@ -22,10 +22,13 @@
 //!    renders itself instead; the descendants stay in the load queue.
 //!    (Basemap solved this with per-quadrant masks; mesh tiles are opaque
 //!    GLBs, so frame-history kicking is the general mechanism.)
-//! 6. Load priorities — Urgent (camera inside volume), then Normal (current
-//!    cut), then Preload (ancestors of the cut) — recomputed every frame; the
+//! 6. Load priorities — Urgent (camera inside volume, a hole, or a gap on
+//!    screen), then Descend (refinement frontier), then Normal (current cut),
+//!    then Preload (ancestors of the cut) — recomputed every frame; the
 //!    scheduler in `lib.rs` diffs against in-flight requests and drops the
-//!    ones that fell out of the cut.
+//!    ones that fell out of the cut. A tile whose footprint nothing paints
+//!    this frame (a gap the kicking rule leaves beside finer tiles on screen)
+//!    loads before any tile that only adds detail.
 //!
 //! Everything here is pure data + math (no ECS, no IO) so the decision logic
 //! is unit-tested without rendering.
@@ -406,7 +409,9 @@ pub fn screen_space_error(ge: f64, dist: f64, k_px: f64) -> f64 {
 /// Preload` so an ascending sort puts the most important requests first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
-    /// Camera inside the tile's bounding volume.
+    /// Camera inside the tile's bounding volume, or the tile paints an area
+    /// nothing paints this frame: a hole's coarse fallback, or a gap beside
+    /// finer tiles on screen ([`Selection::gaps`]).
     Urgent,
     /// Refinement frontier: a childless tile the camera still wants finer than.
     /// Loading it either grafts a deeper subtree (descending toward sharp) or
@@ -446,7 +451,13 @@ pub struct Selection {
     /// Whether the root subtree painted its whole footprint. `false` ⇒ a
     /// genuine traversal HOLE: some on-screen area has no Ready tile to render
     /// (vs. a render-side problem where `covered` is true but pixels are wrong).
+    /// The gaps kicking leaves beside finer tiles on screen do not clear it;
+    /// they are counted in `gaps`.
     pub covered: bool,
+    /// Loads whose tile fills a gap on screen: an area beside finer tiles that
+    /// nothing paints until the tile lands (kicking rule 1). They load
+    /// `Urgent`, nearest first.
+    pub gaps: u32,
 }
 
 /// Frame history needed by zoom-out protection + kicking.
@@ -530,6 +541,7 @@ pub fn select<F: Fn(usize) -> bool>(
         refined: vec![false; n],
         touched: vec![false; n],
         covered: false,
+        gaps: 0,
     };
     if n == 0 {
         return sel;
@@ -541,7 +553,11 @@ pub fn select<F: Fn(usize) -> bool>(
         culled,
         params,
     };
-    sel.covered = visit(&ctx, 0, &mut sel).covered;
+    // Beside `sel.loads`, one entry per load: `Some(dist)` while the load's
+    // tile would paint an area nothing paints yet and no ancestor has resolved
+    // that (by painting it, or by leaving it as a gap beside finer tiles).
+    let mut unpainted: Vec<Option<f64>> = Vec::new();
+    sel.covered = visit(&ctx, 0, &mut sel, &mut unpainted).covered;
 
     // Preload tier: ancestors of the rendered cut that have unloaded content.
     // REPLACE refinement means a loaded ancestor gives instant zoom-out (and a
@@ -596,7 +612,16 @@ fn load_key<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, tile: usize, dist: f64) -> f
     dist * (2.0 - cos)
 }
 
-fn push_load<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, sel: &mut Selection, tile: usize, dist: f64) {
+/// Queue `tile` if it has content to load; `paints` marks it as the tile that
+/// would paint its own unpainted footprint (see `unpainted` in [`select`]).
+fn push_load<F: Fn(usize) -> bool>(
+    ctx: &Ctx<'_, F>,
+    sel: &mut Selection,
+    unpainted: &mut Vec<Option<f64>>,
+    tile: usize,
+    dist: f64,
+    paints: bool,
+) {
     if ctx.content[tile].loadable() {
         let priority = if dist <= INSIDE_EPS {
             Priority::Urgent
@@ -608,10 +633,22 @@ fn push_load<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, sel: &mut Selection, tile: 
             priority,
             key: load_key(ctx, tile, dist),
         });
+        unpainted.push(paints.then_some(dist));
     }
 }
 
-fn visit<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, i: usize, sel: &mut Selection) -> VisitOut {
+/// The loads queued since `from` no longer paint an unpainted area: an
+/// ancestor paints it.
+fn painted(unpainted: &mut [Option<f64>], from: usize) {
+    unpainted[from..].fill(None);
+}
+
+fn visit<F: Fn(usize) -> bool>(
+    ctx: &Ctx<'_, F>,
+    i: usize,
+    sel: &mut Selection,
+    unpainted: &mut Vec<Option<f64>>,
+) -> VisitOut {
     let node = &ctx.tree.nodes[i];
     sel.touched[i] = true;
 
@@ -667,12 +704,13 @@ fn visit<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, i: usize, sel: &mut Selection) 
         && !ctx.content[i].settled()
     {
         wants_refine = true;
-        push_load(ctx, sel, i, dist);
+        push_load(ctx, sel, unpainted, i, dist, false);
     }
 
     if !wants_refine {
-        // Render this tile (leaves always land here).
-        push_load(ctx, sel, i, dist);
+        // Render this tile (leaves always land here). Pending, its footprint
+        // is unpainted until it lands or an ancestor paints it.
+        push_load(ctx, sel, unpainted, i, dist, true);
         // Refinement frontier: a childless tile the camera still wants finer
         // than is the edge we descend from. Upgrade its load to `Descend` so
         // the tree extends toward the view (and the nearest detail paints)
@@ -699,7 +737,8 @@ fn visit<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, i: usize, sel: &mut Selection) 
     if node.refine == Refine::Add {
         // Additive refinement: the parent renders alongside its children —
         // no replacement, so no kicking either.
-        push_load(ctx, sel, i, dist);
+        let from = sel.loads.len();
+        push_load(ctx, sel, unpainted, i, dist, true);
         if ctx.content[i] == TileContent::Ready {
             sel.render.push(i);
         }
@@ -708,7 +747,11 @@ fn visit<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, i: usize, sel: &mut Selection) 
             if (ctx.culled)(c) {
                 continue;
             }
-            any_last |= visit(ctx, c, sel).any_rendered_last;
+            any_last |= visit(ctx, c, sel, unpainted).any_rendered_last;
+        }
+        // A settled parent paints its footprint; its children only add.
+        if ctx.content[i].settled() {
+            painted(unpainted, from);
         }
         return VisitOut {
             covered: ctx.content[i].settled(),
@@ -718,13 +761,14 @@ fn visit<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, i: usize, sel: &mut Selection) 
 
     // REPLACE refinement.
     let checkpoint = sel.render.len();
+    let from = sel.loads.len();
     let mut all_covered = true;
     let mut any_last = false;
     for &c in &node.children {
         if (ctx.culled)(c) {
             continue;
         }
-        let v = visit(ctx, c, sel);
+        let v = visit(ctx, c, sel, unpainted);
         all_covered &= v.covered;
         any_last |= v.any_rendered_last;
     }
@@ -747,8 +791,18 @@ fn visit<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, i: usize, sel: &mut Selection) 
     //    contentless graft-interiors and collapse every on-screen sibling to
     //    coarse (the live "spin → everything blinks coarse" finding). MUST run
     //    before the atomic swap, or a Ready ancestor wins and wipes the cut.
+    //    The gap is on screen until its tiles land, so they load Urgent,
+    //    nearest first and without the screen-edge malus: panning brings new
+    //    area in at the edges, and filling it outranks adding detail anywhere.
     if any_last {
-        push_load(ctx, sel, i, dist);
+        for (req, mark) in sel.loads[from..].iter_mut().zip(&mut unpainted[from..]) {
+            if let Some(gap_dist) = mark.take() {
+                req.priority = Priority::Urgent;
+                req.key = gap_dist;
+                sel.gaps += 1;
+            }
+        }
+        push_load(ctx, sel, unpainted, i, dist, false);
         return VisitOut {
             covered: true,
             any_rendered_last: true,
@@ -761,6 +815,7 @@ fn visit<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, i: usize, sel: &mut Selection) 
     if ctx.content[i] == TileContent::Ready {
         sel.render.truncate(checkpoint);
         sel.render.push(i);
+        painted(unpainted, from);
         return VisitOut {
             covered: true,
             any_rendered_last: ctx.history.rendered[i],
@@ -777,13 +832,18 @@ fn visit<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, i: usize, sel: &mut Selection) 
     //    fills coarse-first and refines on top instead of holing. Every tile on
     //    the uncovered ancestor path lands here, so the SHALLOWEST loadable one
     //    (the quickest, smallest coarse tile) paints the footprint first.
+    //    This fallback, not the finer tiles beneath it, is what fills the
+    //    footprint first, so it alone carries the unpainted mark up; a
+    //    contentless tile leaves the mark on the tiles beneath.
     sel.render.truncate(checkpoint);
     if ctx.content[i].loadable() {
+        painted(unpainted, from);
         sel.loads.push(LoadRequest {
             tile: i,
             priority: Priority::Urgent,
             key: load_key(ctx, i, dist),
         });
+        unpainted.push(Some(dist));
     }
     VisitOut {
         covered: false,
@@ -1156,9 +1216,98 @@ mod tests {
             !sel.render.contains(&1),
             "no coarse collapse over visible fine"
         );
-        // The pending two stay queued so the gap fills with full detail.
+        // The pending two stay queued so the gap fills with full detail, and
+        // first: the gap is on screen.
         let queued: Vec<usize> = sel.loads.iter().map(|r| r.tile).collect();
         assert!(queued.contains(&kids[2]) && queued.contains(&kids[3]));
+        assert_eq!(sel.gaps, 2);
+        for r in &sel.loads[..2] {
+            assert!(kids[2..].contains(&r.tile), "gap tiles lead the queue");
+            assert_eq!(r.priority, Priority::Urgent);
+        }
+    }
+
+    /// After a pan: two leaves of quadrant 1 show and their two siblings are a
+    /// gap; quadrant 2 is painted coarse by its parent while a leaf that wants
+    /// finer streams; quadrant 4 is new and nothing in it is loaded. The gaps
+    /// load before the detail, nearest first, and quadrant 4's coarse fallback
+    /// is the one tile that fills its footprint.
+    #[test]
+    fn gaps_on_screen_load_before_detail() {
+        let mut tree = fixture_tree();
+        let k1 = tree.nodes[1].children.clone();
+        let k2 = tree.nodes[2].children.clone();
+        let k4 = tree.nodes[4].children.clone();
+        // Childless and wanting finer: an unloaded nested tileset.
+        tree.nodes[k2[0]].geometric_error = 4.0;
+        let mut content = all(TileContent::Ready, tree.len());
+        content[k1[2]] = TileContent::Pending;
+        content[k1[3]] = TileContent::Pending;
+        content[k2[0]] = TileContent::Pending;
+        content[4] = TileContent::Pending;
+        for &k in &k4 {
+            content[k] = TileContent::Pending;
+        }
+        let mut history = History {
+            rendered: vec![false; tree.len()],
+            refined: vec![false; tree.len()],
+        };
+        history.rendered[k1[0]] = true;
+        history.rendered[k1[1]] = true;
+        history.rendered[3] = true;
+        let sel = select(
+            &tree,
+            &content,
+            &history,
+            &no_cull,
+            params(DVec3::new(0.0, 25.0, 25.0)),
+        );
+        let req = |t: usize| *sel.loads.iter().find(|r| r.tile == t).unwrap();
+        let rank = |t: usize| sel.loads.iter().position(|r| r.tile == t).unwrap();
+        assert!(sel.render.contains(&2), "quadrant 2 painted coarse");
+        assert_eq!(sel.gaps, 3, "{:?}", sel.loads);
+        for t in [k1[2], k1[3], 4] {
+            assert_eq!(req(t).priority, Priority::Urgent, "gap tile {t}");
+            assert!(rank(t) < rank(k2[0]), "gap tile {t} before detail");
+        }
+        assert_eq!(req(k2[0]).priority, Priority::Descend);
+        for &t in &k4 {
+            assert_eq!(req(t).priority, Priority::Normal, "q4 detail {t}");
+        }
+        // Nearest first: the gaps' key is their distance.
+        assert!(sel.loads[..3].windows(2).all(|w| w[0].key <= w[1].key));
+        let d = |t: usize| {
+            tree.nodes[t]
+                .volume
+                .distance_to(DVec3::new(0.0, 25.0, 25.0))
+        };
+        assert!((req(k1[2]).key - d(k1[2])).abs() < 1e-9);
+    }
+
+    /// An area an ancestor paints coarse has no gap: its detail keeps its
+    /// tier.
+    #[test]
+    fn coarse_painted_area_has_no_gap() {
+        let tree = fixture_tree();
+        let mut content = all(TileContent::Ready, tree.len());
+        let kids = tree.nodes[1].children.clone();
+        for &k in &kids {
+            content[k] = TileContent::Pending;
+        }
+        let history = History {
+            rendered: vec![false; tree.len()],
+            refined: vec![false; tree.len()],
+        };
+        let sel = select(
+            &tree,
+            &content,
+            &history,
+            &no_cull,
+            params(DVec3::new(0.0, 5.0, 0.0)),
+        );
+        assert!(sel.render.contains(&1), "the parent paints coarse");
+        assert_eq!(sel.gaps, 0);
+        assert!(sel.loads.iter().all(|r| r.priority == Priority::Normal));
     }
 
     /// A pending tile under a CONTENTLESS parent (P3DT's grafted interiors)
@@ -1194,8 +1343,11 @@ mod tests {
             assert!(sel.render.contains(&k), "rendered sibling {k} kept");
         }
         assert!(!sel.render.contains(&0), "root does not wipe the region");
-        // The pending sibling stays queued.
-        assert!(sel.loads.iter().any(|r| r.tile == kids[3]));
+        // The pending sibling stays queued, first: under a contentless parent
+        // it is the only tile that fills the gap.
+        assert_eq!(sel.loads[0].tile, kids[3]);
+        assert_eq!(sel.loads[0].priority, Priority::Urgent);
+        assert_eq!(sel.gaps, 1);
         // The other quadrants' leaves are untouched.
         assert_eq!(sel.render.len(), 3 + 12);
     }

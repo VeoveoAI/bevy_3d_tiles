@@ -681,8 +681,13 @@ pub struct Tiles3dLoadStats {
     /// Wanted loads not yet started, by priority: urgent, descend (the
     /// refinement frontier), normal, preload (ancestors of the cut).
     pub waiting: [u32; 4],
-    /// Every set's selection painted its whole footprint (no hole).
+    /// Every set's selection painted its whole footprint (no hole). A gap
+    /// beside finer tiles on screen does not clear it; see `gaps`.
     pub covered: bool,
+    /// Wanted loads (in flight or waiting) whose tile fills a gap on screen:
+    /// an area beside finer tiles that nothing paints until the tile lands.
+    /// They load first.
+    pub gaps: u32,
 }
 
 /// Live tilesets + scheduler counters.
@@ -2594,6 +2599,7 @@ fn drive_tiles3d(
             stats.rendered_by_depth[depth] += 1;
         }
         stats.covered &= sel.covered;
+        stats.gaps += sel.gaps;
         wanted.extend(
             sel.loads
                 .iter()
@@ -4679,6 +4685,7 @@ mod tests {
         let stats = app.world().resource::<Tiles3dSets>().load_stats().clone();
         assert_eq!(stats.rendered_by_depth, vec![0, 4], "the children cover");
         assert!(stats.covered);
+        assert_eq!(stats.gaps, 0, "painted coarse, not a gap");
         assert_eq!(stats.in_flight, 0);
         assert_eq!(stats.waiting.iter().sum::<u32>(), 16, "{:?}", stats.waiting);
     }
