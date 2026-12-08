@@ -758,6 +758,12 @@ impl Tiles3dSets {
             || self.sets.iter().any(|s| s.anchor == Some(anchor))
     }
 
+    /// Whether opening `anchor`'s tileset failed for good: its root could not be fetched or
+    /// was not a usable tileset. A detach forgives it, so a new attach tries again.
+    pub fn has_failed(&self, anchor: Entity) -> bool {
+        self.failed_anchors.contains(&anchor)
+    }
+
     /// Decoded geometry bytes of every resident tile across all sets — the
     /// same sum the memory-pressure valve uses (what sits in CPU memory is
     /// [`Tiles3dSets::resident_cpu_bytes`]). For the host's global memory
@@ -3435,6 +3441,40 @@ mod tests {
             .map(|c| c.within)
             .collect();
         assert_eq!(set1, vec![0, 1, 2], "within-set order intact");
+    }
+
+    /// A root that cannot be opened marks its anchor failed, which the host reads with
+    /// `has_failed`; an anchor still opening has not failed.
+    #[test]
+    fn an_anchor_whose_root_fails_to_open_has_failed() {
+        let mut app = despawn_test_app(test_config());
+        let anchor = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_mut::<Tiles3dSets>()
+            .pending_anchors
+            .insert(anchor);
+        let sets = app.world().resource::<Tiles3dSets>();
+        assert!(
+            sets.has_anchor(anchor) && !sets.has_failed(anchor),
+            "opening"
+        );
+        let tx = app.world().resource::<Tiles3dChannel>().tx.clone();
+        tx.send(Tiles3dMsg::TilesetOpened {
+            label: "root".into(),
+            attach: Some(AttachTarget {
+                anchor,
+                local: Transform::IDENTITY,
+                owner_id: None,
+                sse_threshold_px: None,
+                main_world_meshes: false,
+            }),
+            result: Err("503 Service Unavailable".into()),
+        })
+        .unwrap();
+        app.update();
+        let sets = app.world().resource::<Tiles3dSets>();
+        assert!(sets.has_failed(anchor), "failed after the open failed");
+        assert!(sets.has_anchor(anchor), "a failed anchor is still taken");
     }
 
     /// The cursor is keyed by set id, so it stays sane when the set it points

@@ -106,3 +106,14 @@ while detail elsewhere streamed.
   `coarse_painted_area_has_no_gap`, and the gap assertions in
   `partial_refinement_keeps_onscreen_children_no_coarse_collapse` and
   `contentless_parent_with_rendered_siblings_brakes_the_cascade`.
+
+### Telling a failed tileset from one still opening
+
+Upstream's `Tiles3dSets::has_anchor` is true while an anchor's tileset opens, once it is
+open, and after its root failed for good, so a host cannot tell a failed tileset from one
+still opening. `Tiles3dSets::has_failed(anchor)` is true only after the root could not be
+fetched or was not a usable tileset, until a detach forgives it. Earth's viewer reports
+its globe `failed` with it.
+
+- Check: `tests::an_anchor_whose_root_fails_to_open_has_failed`, through the real
+  `receive_tiles3d` with a root that answers 503.
