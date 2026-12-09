@@ -44,6 +44,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bevy::camera::Projection;
 use bevy::camera::primitives::{Aabb, Frustum, Sphere};
@@ -160,11 +161,17 @@ pub struct Tiles3dConfig {
     /// do. Sharing the field made a 23-tileset scene refill a re-entered area
     /// at 2 tiles/set/frame — seconds of visible catch-up under an orbit.
     pub max_respawns_per_frame: usize,
-    /// Frames an out-of-cut tile stays resident before eviction (zoom/orbit
-    /// in-and-back reuse, mirrors basemap). Generous: P3DT content is never
-    /// CAS-cached (ToS), so every eviction is a real re-download and the
-    /// view rebuilds coarse-to-fine.
-    pub grace_frames: u64,
+    /// How long an out-of-cut tile stays resident before eviction (zoom/orbit
+    /// in-and-back reuse, mirrors basemap). Measured on the app's virtual
+    /// clock (`Time` in `Update`), which advances at most its `max_delta`
+    /// (250 ms by default) per frame: a page that stops drawing, such as a
+    /// hidden browser tab, does not age its tiles. Time, not frames: a frame
+    /// count is a shorter window on a faster display (600 frames are 10 s at
+    /// 60 Hz and 5 s at 120 Hz). Generous: P3DT content is never CAS-cached
+    /// (ToS), so every eviction is a re-fetch and a re-decode, and the view
+    /// rebuilds coarse-to-fine. `max_resident_tiles` still bounds the set,
+    /// evicting the least recently wanted tiles first.
+    pub grace: Duration,
     /// Hard cap on resident (spawned) tiles per tileset.
     pub max_resident_tiles: usize,
     /// Tree-compaction floor: don't reclaim grafted subtrees until the tree has
@@ -238,7 +245,7 @@ impl Default for Tiles3dConfig {
             // area (hundreds of tiles) refills in a handful of frames instead of
             // trickling in visibly behind the camera.
             max_respawns_per_frame: 64,
-            grace_frames: 600,
+            grace: Duration::from_secs(10),
             max_resident_tiles: 1024,
             // Comfortable working set before reclaiming: the grace window keeps
             // recently-seen grafts, so this is mostly the floor that stops us
@@ -472,8 +479,9 @@ pub struct ActiveTileset {
     /// rides `resize`/`gather` with the rest of the per-tile arrays.
     caches: Vec<Vec<CachedItem>>,
     history: History,
-    /// Frame each tile was last in the wanted set (eviction clock).
-    last_touched: Vec<u64>,
+    /// When each tile was last in the wanted set, on the virtual clock (the
+    /// eviction clock; see [`Tiles3dConfig::grace`]).
+    last_touched: Vec<Duration>,
     /// External tilesets grafted into `tree`, for compaction (reclaim + restore).
     grafts: Vec<GraftRecord>,
     /// `tree.len()` at the last compaction pass — the compactor only re-scans
@@ -681,6 +689,9 @@ pub struct Tiles3dLoadStats {
     /// Wanted loads not yet started, by priority: urgent, descend (the
     /// refinement frontier), normal, preload (ancestors of the cut).
     pub waiting: [u32; 4],
+    /// Tiles resident after the frame's eviction: on screen, or kept with
+    /// their decoded assets for reuse (see [`Tiles3dConfig::grace`]).
+    pub resident: u32,
     /// Every set's selection painted its whole footprint (no hole). A gap
     /// beside finer tiles on screen does not clear it; see `gaps`.
     pub covered: bool,
@@ -705,7 +716,6 @@ pub struct Tiles3dSets {
     /// entity (no per-frame retry storms; a respawned twin is a new entity
     /// and gets a fresh attempt).
     failed_anchors: std::collections::HashSet<Entity>,
-    frame: u64,
     next_set_id: u64,
     next_generation: u64,
     /// [`Tiles3dSets::resident_content_bytes`] as of the end of the last
@@ -1286,7 +1296,7 @@ fn receive_tiles3d(
                                 slots: vec![TileSlot::NotLoaded; n],
                                 caches: vec![Vec::new(); n],
                                 history,
-                                last_touched: vec![0; n],
+                                last_touched: vec![Duration::ZERO; n],
                                 grafts: Vec::new(),
                                 compact_high_water: n,
                                 root_entity,
@@ -1381,7 +1391,7 @@ fn receive_tiles3d(
                                 let n = set.tree.len();
                                 set.slots.resize(n, TileSlot::NotLoaded);
                                 set.caches.resize(n, Vec::new());
-                                set.last_touched.resize(n, 0);
+                                set.last_touched.resize(n, Duration::ZERO);
                                 set.rtc_centers.resize(n, None);
                                 set.history.resize(n);
                                 set.slots[tile] = TileSlot::NotLoaded;
@@ -2105,9 +2115,9 @@ fn gather<T: Clone>(v: &[T], keep: &[bool]) -> Vec<T> {
 /// grafted subtrees and restores each graft-point's `content_uri` so revisiting
 /// re-grafts. Renumbers tiles, so it runs occasionally (amortized), never per
 /// frame. Returns the number of tiles reclaimed.
-fn compact_grafted_subtrees(set: &mut ActiveTileset, frame: u64, grace: u64) -> usize {
+fn compact_grafted_subtrees(set: &mut ActiveTileset, now: Duration, grace: Duration) -> usize {
     let n = set.tree.len();
-    let stale = |i: usize| frame.saturating_sub(set.last_touched[i]) > grace;
+    let stale = |i: usize| now.saturating_sub(set.last_touched[i]) > grace;
 
     // `keep[i]` defaults true; a prunable grafted subtree flips its nodes false.
     // Because we only ever drop COMPLETE subtrees rooted at a grafted child,
@@ -2271,19 +2281,19 @@ fn drive_tiles3d(
     // releases its host tokens through. Cloned out of the Res BEFORE
     // `fetch::spawn_io` — the task must not capture the Res. One tuple param:
     // this system is at bevy's 16-param cap with `points`.
-    hooks: (Res<TilePrepareHook>, Res<TileTextureHook>),
+    hooks: (Res<TilePrepareHook>, Res<TileTextureHook>, Res<Time>),
 ) {
     let (prepare_hook, texture_hook) = (hooks.0.0.clone(), hooks.1.0.clone());
+    // The eviction clock: virtual time, which a hidden page does not advance.
+    let now = hooks.2.elapsed();
     let Tiles3dSets {
         sets,
-        frame,
         next_generation,
         resident_bytes: resident_cache,
         resident_cpu: cpu_cache,
         load_stats,
         ..
     } = &mut *sets;
-    *frame += 1;
 
     // GC: a set whose root entity died — or whose anchor died (ECEF roots
     // are NOT parented under their anchor, so the hierarchy can't cascade
@@ -2437,7 +2447,7 @@ fn drive_tiles3d(
             && set.tree.len() >= config.tree_compact_min
             && set.tree.len() >= set.compact_high_water.saturating_mul(3) / 2
         {
-            let reclaimed = compact_grafted_subtrees(set, *frame, config.grace_frames);
+            let reclaimed = compact_grafted_subtrees(set, now, config.grace);
             set.compact_high_water = set.tree.len();
             compacted_this_frame = true;
             if reclaimed > 0 {
@@ -2619,7 +2629,7 @@ fn drive_tiles3d(
         // Eviction clock: everything the pass wanted stays fresh.
         for (i, &touched) in sel.touched.iter().enumerate() {
             if touched {
-                set.last_touched[i] = *frame;
+                set.last_touched[i] = now;
             }
         }
 
@@ -2799,7 +2809,7 @@ fn drive_tiles3d(
         // scheduler and eviction below need (nothing between here and the
         // eviction changes a slot's Ready/InFlight state).
         let mut has_ready = false;
-        let mut resident: Vec<(usize, u64)> = Vec::new();
+        let mut resident: Vec<(usize, Duration)> = Vec::new();
         for (i, slot) in set.slots.iter_mut().enumerate() {
             match slot {
                 TileSlot::InFlight { generation } if !wanted[i] => {
@@ -2877,11 +2887,10 @@ fn drive_tiles3d(
         // ignore the refinement hold, and it drops the CACHE too — evicting a
         // held tile opens the hole the hold exists to prevent and pays a
         // re-download to close it. Both arms are gated: the grace arm because a
-        // long starved motion can outlast `grace_frames`, the overflow arm
+        // long starved motion can outlast `grace`, the overflow arm
         // because it consults no clock at all.
-        let now = *frame;
         let evictable = |i: usize| !want_visible[i] && !hold[i];
-        let expired = |seen: u64| now.saturating_sub(seen) > config.grace_frames;
+        let expired = |seen: Duration| now.saturating_sub(seen) > config.grace;
         let mut evict: Vec<usize> = resident
             .iter()
             .filter(|&&(i, seen)| evictable(i) && expired(seen))
@@ -2890,7 +2899,7 @@ fn drive_tiles3d(
         if resident.len() - evict.len() > config.max_resident_tiles {
             // Everything evictable the grace arm did not take: the same
             // predicate with the clock negated (no O(resident × evict) scan).
-            let mut extras: Vec<(usize, u64)> = resident
+            let mut extras: Vec<(usize, Duration)> = resident
                 .iter()
                 .filter(|&&(i, seen)| evictable(i) && !expired(seen))
                 .copied()
@@ -2899,6 +2908,7 @@ fn drive_tiles3d(
             let over = resident.len() - evict.len() - config.max_resident_tiles;
             evict.extend(extras.iter().take(over).map(|(i, _)| *i));
         }
+        stats.resident += (resident.len() - evict.len()) as u32;
         for i in evict {
             if let TileSlot::Ready {
                 entity,
@@ -3499,6 +3509,8 @@ mod tests {
 
     /// Per-tile ledger cost of the synthetic sets below.
     const TEST_TILE_BYTES: u64 = 100;
+    /// What one `app.update()` advances the test app's clock by.
+    const TEST_FRAME: Duration = Duration::from_millis(16);
 
     /// Streaming config for the synthetic sets: a spawn budget big enough that a
     /// whole cut lands in one frame (tests that care about the budget lower it),
@@ -3512,8 +3524,9 @@ mod tests {
     }
 
     /// Just enough app to run the streamer's two systems: real `Assets<Mesh>` (so
-    /// cached handles are real handles), the `RequestRedraw` message, and the
-    /// plugin. No render/window/transform plugins — nothing here draws, and
+    /// cached handles are real handles), the `RequestRedraw` message, a clock
+    /// that advances [`TEST_FRAME`] per update, and the plugin. No
+    /// render/window/transform plugins — nothing here draws, and
     /// `GlobalTransform`s are set by hand.
     fn despawn_test_app(config: Tiles3dConfig) -> App {
         let mut app = App::new();
@@ -3522,7 +3535,8 @@ mod tests {
             .init_resource::<Assets<Image>>()
             .add_message::<RequestRedraw>()
             .insert_resource(config)
-            .add_plugins(Tiles3dPlugin);
+            .add_plugins((bevy::time::TimePlugin, Tiles3dPlugin))
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(TEST_FRAME));
         // The heavy-renderer stores the host's render plugins normally own
         // (`receive_tiles3d` takes them as `ResMut` under these features). Absent,
         // param validation fails the whole system and every test here panics —
@@ -3645,7 +3659,7 @@ mod tests {
             ],
             caches,
             history,
-            last_touched: vec![0; n],
+            last_touched: vec![Duration::ZERO; n],
             grafts: Vec::new(),
             compact_high_water: n,
             root_entity,
@@ -4056,7 +4070,7 @@ mod tests {
         app.update();
         assert_eq!(visible_tiles(&app), leaves, "leaf cut on screen");
 
-        // Out of the cut, well inside `grace_frames`.
+        // Out of the cut, well inside `grace`.
         move_camera(&mut app, cam, Vec3::new(0.0, 0.0, 60_000.0));
         app.update();
         app.update();
@@ -4088,6 +4102,89 @@ mod tests {
             app.world().resource::<Tiles3dDecodeStats>().tiles,
             0,
             "no tile was decoded — re-entry is a spawn, not a decode"
+        );
+    }
+
+    /// Leaves of [`synth_tree`] on screen, then the camera pulled back so they
+    /// leave the cut: the app, and the leaves' indices.
+    fn leaves_out_of_the_cut(grace: Duration) -> (App, Vec<usize>) {
+        let mut app = despawn_test_app(Tiles3dConfig {
+            grace,
+            ..test_config()
+        });
+        let tree = synth_tree([100.0, 6.0, 0.0]);
+        let leaves = tiles_at_depth(&tree, 2);
+        let (_, cam, _) = install_set(
+            &mut app,
+            tree,
+            SetFrame::Anchored,
+            Vec3::new(0.0, 0.0, 600.0),
+        );
+        app.update();
+        app.update();
+        assert_eq!(visible_tiles(&app), leaves, "leaf cut on screen");
+        move_camera(&mut app, cam, Vec3::new(0.0, 0.0, 60_000.0));
+        (app, leaves)
+    }
+
+    fn resident_leaves(app: &App, leaves: &[usize]) -> usize {
+        let sets = app.world().resource::<Tiles3dSets>();
+        leaves
+            .iter()
+            .filter(|&&l| matches!(sets.sets[0].slots[l], TileSlot::Ready { .. }))
+            .count()
+    }
+
+    /// The grace window is time on the virtual clock, not a frame count: a
+    /// tile out of the cut stays resident until `grace` has passed, however
+    /// many frames that takes, and is evicted after it.
+    #[test]
+    fn grace_is_time_not_frames() {
+        let (mut app, leaves) = leaves_out_of_the_cut(Duration::from_secs(1));
+        for _ in 0..40 {
+            app.update(); // 0.64 s
+        }
+        assert_eq!(
+            resident_leaves(&app, &leaves),
+            leaves.len(),
+            "kept inside the window"
+        );
+        assert_eq!(
+            app.world().resource::<Tiles3dSets>().load_stats().resident as usize,
+            app.world().resource::<Tiles3dSets>().sets[0]
+                .slots
+                .iter()
+                .filter(|s| matches!(s, TileSlot::Ready { .. }))
+                .count(),
+            "the stats count the resident tiles"
+        );
+        for _ in 0..40 {
+            app.update(); // 1.28 s
+        }
+        assert_eq!(
+            resident_leaves(&app, &leaves),
+            0,
+            "evicted once the window passed"
+        );
+    }
+
+    /// A page that stops drawing, such as a hidden browser tab, does not age
+    /// its tiles: across a minute-long pause the virtual clock advances by its
+    /// `max_delta` (250 ms), so the tiles are still resident when it draws again.
+    #[test]
+    fn a_pause_does_not_age_resident_tiles() {
+        let (mut app, leaves) = leaves_out_of_the_cut(Duration::from_secs(1));
+        app.update();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::from_secs(60),
+        ));
+        app.update();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(TEST_FRAME));
+        app.update();
+        assert_eq!(
+            resident_leaves(&app, &leaves),
+            leaves.len(),
+            "a pause kept them"
         );
     }
 
@@ -4736,7 +4833,7 @@ mod tests {
     #[test]
     fn resident_bytes_cached_by_drive_matches_slot_sum() {
         let mut app = despawn_test_app(Tiles3dConfig {
-            grace_frames: 0,
+            grace: Duration::ZERO,
             ..test_config()
         });
         let tree = synth_tree([100.0, 6.0, 0.0]);

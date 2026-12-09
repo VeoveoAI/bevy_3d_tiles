@@ -117,3 +117,21 @@ its globe `failed` with it.
 
 - Check: `tests::an_anchor_whose_root_fails_to_open_has_failed`, through the real
   `receive_tiles3d` with a root that answers 503.
+
+### An eviction window in time, not frames
+
+Upstream keeps a tile that leaves the cut for `grace_frames` (600) frames, then evicts it,
+dropping its decoded assets. A frame count is a shorter window on a faster display: 10 s at
+60 Hz, 5 s at 120 Hz. Measured on Earth at 120 Hz, 2026-12-08: after a pan away of 15 s and
+back, the page requested 68 tiles it had loaded before. The browser cache answered all 68,
+since Google sends `Cache-Control: private, max-age=14400`, but each one was decoded and
+uploaded again, and the view rebuilt coarse-to-fine.
+
+- `Tiles3dConfig::grace` is a `Duration` on the app's virtual clock (`Time` in `Update`,
+  default 10 s). The virtual clock advances at most its `max_delta` per frame, so a page
+  that stops drawing, such as a hidden tab, does not age its tiles. `max_resident_tiles`
+  still bounds a set, evicting the least recently wanted tiles first.
+- `Tiles3dLoadStats::resident` counts the tiles resident after the frame's eviction, for a
+  host to see what its window keeps.
+- Check: `tests::grace_is_time_not_frames` and `a_pause_does_not_age_resident_tiles`,
+  through the real `drive_tiles3d` on a clock that advances 16 ms per update.
