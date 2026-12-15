@@ -33,7 +33,7 @@
 //! Everything here is pure data + math (no ECS, no IO) so the decision logic
 //! is unit-tested without rendering.
 
-use bevy::math::{DMat4, DVec3, DVec4};
+use bevy::math::{DMat3, DMat4, DVec3, DVec4};
 
 use super::geo;
 use super::schema::{self, Refine, VolumeKind};
@@ -93,29 +93,55 @@ impl WorldVolume {
             }
         }
     }
-
-    fn transformed(&self, m: &DMat4) -> WorldVolume {
-        match self {
-            WorldVolume::Sphere { center, radius } => WorldVolume::Sphere {
-                center: m.transform_point3(*center),
-                radius: radius * max_scale(m),
-            },
-            WorldVolume::Obb { center, half_axes } => WorldVolume::Obb {
-                center: m.transform_point3(*center),
-                half_axes: half_axes.map(|a| m.transform_vector3(a)),
-            },
-        }
-    }
 }
 
-/// Largest column scale of the 3×3 part — the factor a sphere radius grows by
-/// under `m` (exact for uniform/rigid transforms, conservative otherwise).
+/// Largest column scale of the 3×3 part. This is the largest stretch when
+/// the columns are orthogonal, and can underestimate it under shear.
 pub fn max_scale(m: &DMat4) -> f64 {
     m.x_axis
         .truncate()
         .length()
         .max(m.y_axis.truncate().length())
         .max(m.z_axis.truncate().length())
+}
+
+/// Largest singular value of the affine transform's linear part. The length
+/// of its longest column misses the maximum stretch when composing rotated
+/// nonuniform scales produces shear.
+fn maximum_stretch(transform: DMat4) -> f64 {
+    let x = transform.x_axis.truncate();
+    let y = transform.y_axis.truncate();
+    let z = transform.z_axis.truncate();
+    let scale = x.abs().max(y.abs()).max(z.abs()).max_element();
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let (x, y, z) = (x / scale, y / scale, z / scale);
+    let xx = x.length_squared();
+    let yy = y.length_squared();
+    let zz = z.length_squared();
+    let xy = x.dot(y);
+    let xz = x.dot(z);
+    let yz = y.dot(z);
+    let off_diagonal = xy * xy + xz * xz + yz * yz;
+    if off_diagonal == 0.0 {
+        return scale * xx.max(yy).max(zz).sqrt();
+    }
+
+    // Largest eigenvalue of the symmetric Gram matrix, using the closed
+    // form for a centred, normalized 3×3 matrix.
+    let mean = (xx + yy + zz) / 3.0;
+    let spread =
+        (((xx - mean).powi(2) + (yy - mean).powi(2) + (zz - mean).powi(2) + 2.0 * off_diagonal)
+            / 6.0)
+            .sqrt();
+    let centered = DMat3::from_cols(
+        DVec3::new(xx - mean, xy, xz) / spread,
+        DVec3::new(xy, yy - mean, yz) / spread,
+        DVec3::new(xz, yz, zz - mean) / spread,
+    );
+    let angle = (centered.determinant() * 0.5).clamp(-1.0, 1.0).acos() / 3.0;
+    scale * (mean + 2.0 * spread * angle.cos()).sqrt()
 }
 
 /// 3D Tiles' tileset frame is right-handed **Z-up** (x east, y north, z up
@@ -160,6 +186,7 @@ pub struct TileNode {
     pub children: Vec<usize>,
     /// Tree depth (root = 0) — for debug/cut-composition reporting.
     pub depth: u32,
+    /// Effective geometric error used for selection in the tree frame.
     pub geometric_error: f64,
     pub refine: Refine,
     pub content_uri: Option<String>,
@@ -209,6 +236,7 @@ impl TileTree {
             world_from_tileset,
             None,
             frame,
+            tileset.asset.version == "1.1",
         )?;
         Ok(tree)
     }
@@ -239,6 +267,7 @@ impl TileTree {
             parent_world,
             parent_volume,
             frame,
+            external.asset.version == "1.1",
         )?;
         self.nodes[at].children.push(idx);
         Ok(idx)
@@ -297,6 +326,7 @@ fn build_node(
     parent_world: DMat4,
     parent_volume: Option<WorldVolume>,
     frame: TreeFrame,
+    scale_geometric_error: bool,
 ) -> Result<usize, String> {
     // The tile's own transform applies to its bounding volume AND content,
     // and composes down the tree (3D Tiles §"tile transforms").
@@ -306,21 +336,30 @@ fn build_node(
         .unwrap_or(DMat4::IDENTITY);
     let world = parent_world * local;
 
-    let volume = match tile.bounding_volume.kind() {
+    // 1.1 applies the largest stretch of the composed tile transform in the
+    // tree frame; 1.0 leaves the authored error in metres. The renderer's
+    // anchor/ECEF-origin transform is applied per frame outside this tree.
+    let kind = tile.bounding_volume.kind();
+    let scale_error = scale_geometric_error && tile.geometric_error != 0.0;
+    let stretch = if scale_error || matches!(kind, Some(VolumeKind::Sphere(_))) {
+        maximum_stretch(world)
+    } else {
+        1.0
+    };
+    let volume = match kind {
         Some(VolumeKind::Sphere([cx, cy, cz, r])) => WorldVolume::Sphere {
-            center: DVec3::new(cx, cy, cz),
-            radius: r,
-        }
-        .transformed(&world),
+            center: world.transform_point3(DVec3::new(cx, cy, cz)),
+            radius: r * stretch,
+        },
         Some(VolumeKind::Box(b)) => WorldVolume::Obb {
-            center: DVec3::new(b[0], b[1], b[2]),
+            center: world.transform_point3(DVec3::new(b[0], b[1], b[2])),
             half_axes: [
                 DVec3::new(b[3], b[4], b[5]),
                 DVec3::new(b[6], b[7], b[8]),
                 DVec3::new(b[9], b[10], b[11]),
-            ],
-        }
-        .transformed(&world),
+            ]
+            .map(|axis| world.transform_vector3(axis)),
+        },
         // Regions are EPSG:4979 absolutes — per spec they are NOT affected
         // by tile transforms, so the conversion ignores `world`.
         Some(VolumeKind::Region(r)) if frame == TreeFrame::Ecef => geo::region_to_ecef_volume(&r),
@@ -343,7 +382,11 @@ fn build_node(
         parent,
         children: Vec::new(),
         depth,
-        geometric_error: tile.geometric_error,
+        geometric_error: if scale_error {
+            tile.geometric_error * stretch
+        } else {
+            tile.geometric_error
+        },
         refine,
         content_uri: tile.content.as_ref().map(|c| c.uri.clone()),
         volume,
@@ -362,6 +405,7 @@ fn build_node(
             world,
             Some(volume),
             frame,
+            scale_geometric_error,
         )?);
     }
     tree.nodes[idx].children = children;
@@ -1667,6 +1711,115 @@ mod tests {
             .world_from_content
             .transform_point3(DVec3::ZERO);
         assert!((p - DVec3::new(10.0, 3.0, 0.0)).length() < 1e-9);
+    }
+
+    #[test]
+    fn tile_version_and_transform_change_the_render_cut_and_loads() {
+        // Regions stay in ECEF regardless of tile transform, so both the
+        // scaled and unscaled cases have the same camera distance.
+        let json = br#"{
+            "asset": { "version": "1.1" },
+            "geometricError": 100,
+            "root": {
+                "boundingVolume": { "region": [-0.001, -0.001, 0.001, 0.001, 0, 0] },
+                "geometricError": 10,
+                "content": { "uri": "coarse.glb" },
+                "children": [{
+                    "boundingVolume": { "region": [-0.001, -0.001, 0.001, 0.001, 0, 0] },
+                    "geometricError": 0,
+                    "content": { "uri": "fine.glb" }
+                }]
+            }
+        }"#;
+        let mut tileset = schema::parse_tileset(json).unwrap();
+        let rotation = DMat4::from_rotation_x(0.37) * DMat4::from_rotation_z(0.61);
+        let scale = DMat4::from_scale(DVec3::splat(2.0));
+        let mut view = params(DVec3::X * (crate::geodesy::WGS84_EQUATORIAL_RADIUS_M + 1000.0));
+        view.k_px = 1000.0;
+        let mut history = History::default();
+        history.resize(2);
+
+        for (version, transform, effective_error, fine) in [
+            ("1.1", DMat4::IDENTITY, 10.0, false),
+            ("1.1", rotation, 10.0, false),
+            ("1.1", rotation * scale, 20.0, true),
+            ("1.0", rotation * scale, 10.0, false),
+        ] {
+            tileset.asset.version = version.into();
+            tileset.root.transform = Some(transform.to_cols_array());
+            let tree = TileTree::build(&tileset, DMat4::IDENTITY, TreeFrame::Ecef).unwrap();
+            assert!((tree.nodes[0].geometric_error - effective_error).abs() < 1e-10);
+
+            let pending = select(
+                &tree,
+                &[TileContent::Ready, TileContent::Pending],
+                &history,
+                &no_cull,
+                view,
+            );
+            assert_eq!(pending.render, [0]);
+            assert_eq!(pending.loads.len(), usize::from(fine));
+            if fine {
+                assert_eq!(pending.loads[0].tile, 1);
+            }
+
+            let ready = select(&tree, &[TileContent::Ready; 2], &history, &no_cull, view);
+            assert_eq!(ready.render, [usize::from(fine)]);
+        }
+    }
+
+    #[test]
+    fn grafted_error_uses_the_external_version_and_composed_transforms() {
+        let mut host = schema::parse_tileset(
+            br#"{
+                "asset": { "version": "1.0" },
+                "geometricError": 100,
+                "root": {
+                    "boundingVolume": { "sphere": [0, 0, 0, 20] },
+                    "geometricError": 10,
+                    "content": { "uri": "external.json" }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut external = schema::parse_tileset(
+            br#"{
+                "asset": { "version": "1.1" },
+                "geometricError": 100,
+                "root": {
+                    "boundingVolume": { "sphere": [0, 0, 0, 10] },
+                    "geometricError": 8,
+                    "children": [{
+                        "boundingVolume": { "sphere": [0, 0, 0, 1] },
+                        "geometricError": 3
+                    }]
+                }
+            }"#,
+        )
+        .unwrap();
+        host.root.transform = Some(DMat4::from_scale(DVec3::new(2.0, 1.0, 1.0)).to_cols_array());
+        external.root.transform =
+            Some(DMat4::from_rotation_z(std::f64::consts::FRAC_PI_4).to_cols_array());
+        external.root.children[0].transform =
+            Some(DMat4::from_scale(DVec3::new(1.0, 3.0, 1.0)).to_cols_array());
+
+        // The composed grandchild matrix has Gram block [[2.5, -4.5],
+        // [-4.5, 22.5]]. Column lengths alone miss its largest stretch.
+        let stretch = ((25.0 + 481.0_f64.sqrt()) / 2.0).sqrt();
+        for (host_version, external_version, expected) in [
+            ("1.0", "1.1", [10.0, 16.0, 3.0 * stretch]),
+            ("1.1", "1.0", [20.0, 8.0, 3.0]),
+        ] {
+            host.asset.version = host_version.into();
+            external.asset.version = external_version.into();
+            let mut tree = TileTree::build(&host, ZUP_TO_BEVY, TreeFrame::Local).unwrap();
+            assert_eq!(tree.graft(0, &external, TreeFrame::Local).unwrap(), 1);
+            for (node, expected) in tree.nodes.iter().zip(expected) {
+                assert!((node.geometric_error - expected).abs() < 1e-10);
+            }
+            let (_, radius) = tree.nodes[2].volume.bounding_sphere();
+            assert!((radius - stretch).abs() < 1e-10);
+        }
     }
 
     #[test]

@@ -135,3 +135,18 @@ uploaded again, and the view rebuilt coarse-to-fine.
   host to see what its window keeps.
 - Check: `tests::grace_is_time_not_frames` and `a_pause_does_not_age_resident_tiles`,
   through the real `drive_tiles3d` on a clock that advances 16 ms per update.
+
+### Versioned geometric error and geographic region bounds
+
+- A 3D Tiles 1.1 tile's error is scaled by the largest stretch of its composed tile
+  transforms, including the transform chain above an external tileset. The version of
+  the document declaring the tile governs its error. 1.0 errors are already in metres.
+  Selection runs in the tree frame, with the camera mapped through any runtime anchor
+  or ECEF origin separately.
+- Geographic regions use WGS84 projection extrema to bound their full longitude,
+  latitude and height intervals, including antimeridian crossings. The bound stays
+  local when an oriented box fits, with a globe sphere for regions the box would bound
+  less tightly.
+- Check: `traversal::tests::tile_version_and_transform_change_the_render_cut_and_loads`,
+  `grafted_error_uses_the_external_version_and_composed_transforms` and the region
+  containment tests in `geo::tests`.

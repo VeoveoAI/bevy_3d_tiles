@@ -22,14 +22,17 @@ pub const WGS84_ECC_SQ: f64 = WGS84_FLATTENING * (2.0 - WGS84_FLATTENING);
 /// `lat`/`lon` in **degrees**, ellipsoidal height `h` in **metres**.
 /// Returns `(X, Y, Z)` in metres. Closed form, exact.
 pub fn geodetic_to_ecef(lat: f64, lon: f64, h: f64) -> (f64, f64, f64) {
-    let (sin_lat, cos_lat) = lat.to_radians().sin_cos();
     let (sin_lon, cos_lon) = lon.to_radians().sin_cos();
+    let (radial, z) = ecef_meridian_rad(lat.to_radians(), h);
+    (radial * cos_lon, radial * sin_lon, z)
+}
+
+/// Signed horizontal radius and vertical coordinate at geodetic latitude.
+pub(crate) fn ecef_meridian_rad(lat: f64, h: f64) -> (f64, f64) {
+    let (sin_lat, cos_lat) = lat.sin_cos();
     // Prime-vertical radius of curvature N.
     let n = WGS84_EQUATORIAL_RADIUS_M / (1.0 - WGS84_ECC_SQ * sin_lat * sin_lat).sqrt();
-    let x = (n + h) * cos_lat * cos_lon;
-    let y = (n + h) * cos_lat * sin_lon;
-    let z = (n * (1.0 - WGS84_ECC_SQ) + h) * sin_lat;
-    (x, y, z)
+    ((n + h) * cos_lat, (n * (1.0 - WGS84_ECC_SQ) + h) * sin_lat)
 }
 
 /// ECEF → Bevy-world rotation for the ENU frame anchored at `(lat, lon)`
