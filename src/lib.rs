@@ -2357,19 +2357,15 @@ fn drive_tiles3d(
     // Quality degradation beats "memory access out of bounds"
     // (see Tiles3dConfig::memory_budget_bytes).
     let (mut resident_bytes, mut cpu_bytes): (u64, u64) = (0, 0);
-    let mut in_flight_total: usize = 0;
     for slot in sets.iter().flat_map(|s| s.slots.iter()) {
-        match slot {
-            TileSlot::Ready {
-                bytes,
-                cpu_bytes: c,
-                ..
-            } => {
-                resident_bytes += *bytes;
-                cpu_bytes += *c;
-            }
-            TileSlot::InFlight { .. } => in_flight_total += 1,
-            _ => {}
+        if let TileSlot::Ready {
+            bytes,
+            cpu_bytes: c,
+            ..
+        } = slot
+        {
+            resident_bytes += *bytes;
+            cpu_bytes += *c;
         }
     }
     // The evictions below subtract from it, so it ends the frame exact.
@@ -2388,9 +2384,6 @@ fn drive_tiles3d(
             config.external_pressure,
         );
     }
-    // The load-slot pool is GLOBAL (0.2.0): per-set caps multiplied by the
-    // set count and let a many-tileset scene spike the decode working set.
-    let mut load_slots = config.max_concurrent_loads.saturating_sub(in_flight_total);
     // Hard stop: past 1.5× budget the SSE valve has demonstrably not held the
     // line (a many-tileset coarse cut has a byte floor) — stop STARTING loads
     // until eviction brings residency back down. The host brake latches the
@@ -2413,16 +2406,16 @@ fn drive_tiles3d(
         }
     }
 
-    let mut any_in_flight = false;
+    let mut in_flight_total = 0usize;
     // A wanted tile is spawned-but-not-yet-shown (or still awaiting its respawn
     // budget) somewhere, so the next frame has work to do even if nothing streams.
     let mut pending_respawns = false;
     let mut google_visible = false;
     let mut ground_covering = false;
     let mut compacted_this_frame = false;
-    // Issuable requests across ALL sets — collected per set below, issued
-    // after the loop under the global pool (cross-set fairness).
-    let mut candidates: Vec<LoadCandidate> = Vec::new();
+    // Ranges in `wanted` eligible for the global scheduler, with each set's
+    // pre-eviction readiness. Build candidates only when the pool has room.
+    let mut issuable = Vec::new();
     // Hidden-tile respawn budget, GLOBAL across sets like `max_concurrent_loads`
     // — per set it multiplied by tileset count (tens of sets in a large scene).
     // ponytail: earlier sets in iteration order drain it first; that only delays
@@ -2616,6 +2609,7 @@ fn drive_tiles3d(
         }
         stats.covered &= sel.covered;
         stats.gaps += sel.gaps;
+        let wanted_from = wanted.len();
         wanted.extend(
             sel.loads
                 .iter()
@@ -2801,24 +2795,22 @@ fn drive_tiles3d(
         // frame's wanted loads aborts its network transfer and frees its
         // slot now; a landed stale payload is dropped by the
         // InFlight/generation guard in `receive_tiles3d`.
-        let mut wanted = vec![false; tree.len()];
+        let mut wanted_now = vec![false; tree.len()];
         for req in &sel.loads {
-            wanted[req.tile] = true;
+            wanted_now[req.tile] = true;
         }
         // The ONE per-set slot pass after selection: abort, and gather what the
         // scheduler and eviction below need (nothing between here and the
         // eviction changes a slot's Ready/InFlight state).
-        let mut has_ready = false;
         let mut resident: Vec<(usize, Duration)> = Vec::new();
         for (i, slot) in set.slots.iter_mut().enumerate() {
             match slot {
-                TileSlot::InFlight { generation } if !wanted[i] => {
+                TileSlot::InFlight { generation } if !wanted_now[i] => {
                     fetch::trigger_abort(*generation);
                     *slot = TileSlot::NotLoaded;
                 }
-                TileSlot::InFlight { .. } => any_in_flight = true,
+                TileSlot::InFlight { .. } => in_flight_total += 1,
                 TileSlot::Ready { .. } => {
-                    has_ready = true;
                     resident.push((i, set.last_touched[i]));
                 }
                 TileSlot::NotLoaded | TileSlot::Failed => {}
@@ -2846,38 +2838,8 @@ fn drive_tiles3d(
             _ => false,
         };
 
-        // Collect this set's issuable requests for the cross-set scheduler
-        // after the loop — nothing is issued per set any more, so the first
-        // sets in iteration order can no longer starve the rest of the pool.
-        // `load_slots == 0` (pool fully in flight) skips collection outright:
-        // nothing above this point depends on it, and the abort pass, budget
-        // warn and halt logging all still ran.
-        if load_slots > 0 && !budget_exhausted && !halt_loads {
-            let class = set
-                .anchor
-                .and_then(|a| anchor_tuning.get(a).ok())
-                .and_then(|(class, _)| class)
-                .copied()
-                .unwrap_or_default()
-                .0;
-            let mut within = 0usize;
-            for req in &sel.loads {
-                if !matches!(set.slots[req.tile], TileSlot::NotLoaded) {
-                    continue; // already in flight, ready, or failed
-                }
-                if tree.nodes[req.tile].content_uri.is_none() {
-                    continue;
-                }
-                candidates.push(LoadCandidate {
-                    set_idx,
-                    set_id: set.id,
-                    tile: req.tile,
-                    class,
-                    starving_root: !has_ready && within == 0,
-                    within,
-                });
-                within += 1;
-            }
+        if !budget_exhausted && !halt_loads && wanted_from < wanted.len() {
+            issuable.push((wanted_from..wanted.len(), resident.is_empty()));
         }
 
         // Eviction: out-of-cut residents past the grace window, then the
@@ -2954,11 +2916,33 @@ fn drive_tiles3d(
         ground_covering |= matches!(set.frame, SetFrame::Ecef { .. }) && !sel.render.is_empty();
     }
 
-    // Issue across ALL sets under the GLOBAL concurrency pool (`load_slots`),
-    // in cross-set fairness order — see `sort_load_candidates`. Halt/budget
-    // gating and the empty-pool skip already happened at collection time
-    // (`candidates` is empty in either case, so this is a no-op then).
-    sort_load_candidates(&mut candidates, &rr_cursors);
+    // All sets have cancelled obsolete loads. Their freed slots are available
+    // to every eligible set in this update, including ones visited earlier.
+    let mut load_slots = config.max_concurrent_loads.saturating_sub(in_flight_total);
+    let mut candidates = Vec::new();
+    if load_slots > 0 {
+        for (range, starving) in issuable {
+            let set = &sets[wanted[range.start].0];
+            let class = set
+                .anchor
+                .and_then(|a| anchor_tuning.get(a).ok())
+                .and_then(|(class, _)| class)
+                .copied()
+                .unwrap_or_default()
+                .0;
+            candidates.extend(wanted[range].iter().enumerate().map(
+                |(within, &(set_idx, tile, _))| LoadCandidate {
+                    set_idx,
+                    set_id: set.id,
+                    tile,
+                    class,
+                    starving_root: starving && within == 0,
+                    within,
+                },
+            ));
+        }
+        sort_load_candidates(&mut candidates, &rr_cursors);
+    }
     let mut issued: usize = 0;
     for c in candidates {
         if load_slots == 0 {
@@ -2978,7 +2962,6 @@ fn drive_tiles3d(
         issued += 1;
         // Advance ONLY this class's cursor — see `sort_load_candidates` (c).
         rr_cursors.insert(c.class, c.set_id);
-        any_in_flight = true;
         let abort = fetch::register_abort(generation);
         let source = set.source.clone();
         let tx = channel.tx.clone();
@@ -3051,7 +3034,7 @@ fn drive_tiles3d(
     // still has to be shown) — without this the idle 200 ms tick would crawl
     // through the decode queue (the same lesson as the host asset loader's
     // keep-awake while loading).
-    if any_in_flight || pending_respawns {
+    if load_stats.in_flight > 0 || pending_respawns {
         redraw.write(RequestRedraw);
     }
 }
@@ -3115,6 +3098,9 @@ fn apply_feature_visibility(
 mod tests {
     use super::*;
     use bevy::tasks::block_on;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod scheduler_cancellation;
 
     /// Pins `tile_rtc_to_content_frame` (prepare crate, bevy-free) to the real
     /// `YUP_TO_ZUP`: rtc composes innermost — `… × YUP_TO_ZUP × T(rtc)` — so a

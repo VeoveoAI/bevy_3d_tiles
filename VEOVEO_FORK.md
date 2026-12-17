@@ -88,6 +88,18 @@ measure time to detail.
 
 - Check: `tests::load_stats_report_rendered_depths_and_waiting_loads`.
 
+### Reusing cancelled load slots in the same update
+
+The scheduler counts the in-flight loads that remain after every tileset's
+cancellation pass. The global pool makes the freed slots available to the
+whole current selection in that update, including earlier tilesets. The host's
+in-flight count reflects the retained and newly issued loads. Late deliveries
+from cancelled generations are discarded.
+
+- Check: `tests::scheduler_cancellation` drives the Bevy scheduler through a
+  cut change with a full pool, and checks the same-update handoff, stale
+  delivery, and controls for a full or lowered cap.
+
 ### Gaps on screen load first
 
 Upstream keeps finer tiles on screen while their pending siblings stream (kicking rule
